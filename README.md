@@ -1,5 +1,11 @@
 # Veracode Workflow App - Issue Scan Trigger Script
 
+> **Community tooling.** This script is a community-built helper around the
+> Veracode Workflow App and GitHub Issues; it is not an official Veracode
+> product and is not supported by Veracode. It's offered as-is to make the
+> excellent Workflow App easier to drive at scale across many repos/orgs —
+> feedback and contributions welcome.
+
 Creates or closes GitHub issues across repositories in one or more GitHub organizations to trigger Veracode scans via the Veracode Workflow App. Handles archived repos, temporarily disabled Issues, duplicate prevention, rate limiting, scan pacing, stale scan detection, repo filtering, Veracode profile existence check, parallel processing, and multi-org runs with a CSV audit trail.
 
 ---

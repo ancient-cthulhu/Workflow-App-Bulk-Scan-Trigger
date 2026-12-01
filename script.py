@@ -30,7 +30,6 @@ ISSUE_BODY = "Veracode All Scans"
 IAC_LANGUAGES = frozenset({"HCL", "Bicep"})
 SUBPROCESS_TIMEOUT = 60
 REPO_LIST_TIMEOUT = 300
-# --paginate walks every page in one gh process; 60s is too short on busy repos.
 PAGINATE_TIMEOUT = 180
 DEFAULT_STALE_DAYS = 30
 SECONDARY_RATE_LIMIT_SLEEP = 60
@@ -40,20 +39,12 @@ PARTIAL_STDERR_LIMIT = 500
 DEFAULT_WORKERS = 5
 MAX_WORKERS = 50
 
-# GitHub asks for at least 1s between mutative requests.
 MUTATION_MIN_GAP = 1.0
-# Global minimum gap between issue creations. GitHub's issue-creation limit is
-# undisclosed and fails silently, so this is deliberately conservative.
 DEFAULT_CREATE_INTERVAL = 25.0
 DEFAULT_BATCH_PAUSE = 900.0
-# Delete mode: issue closes per minute, global. Closing (PATCH state) is not
-# content creation, so it is only bound by this and MUTATION_MIN_GAP.
 DEFAULT_CLOSE_PER_MINUTE = 40
 CLOSE_ATTEMPTS = 2
 INFLIGHT_POLL_SECONDS = 60
-# --max-inflight: how long Actions-API errors may last before a repo gives up
-# waiting, how long a full queue may block one repo, and how long a reserved
-# slot is counted before its run must be visible in the central repo.
 INFLIGHT_ERROR_TIMEOUT = 1800
 INFLIGHT_MAX_WAIT = 7 * 3600
 INFLIGHT_GRACE_SECONDS = 300
@@ -70,8 +61,6 @@ VERACODE_PAGE_SIZE = 500
 VERACODE_TIMEOUT = 60
 VERACODE_MAX_RETRIES = 3
 VERACODE_RETRY_SLEEP = 5
-# 7th character of the 8-character API key id prefix (e.g. "vera01ei-...").
-# Ids without a prefix are commercial.
 _VERACODE_KEY_REGION = {"g": "commercial", "e": "eu", "f": "federal"}
 _VERACODE_KEY_PREFIX_RE = re.compile(r"^vera[a-z0-9]{4}-", re.IGNORECASE)
 
@@ -135,11 +124,7 @@ _AUTH_FAILURE_PATTERNS = (
 )
 
 _DEFAULT_CENTRAL_REPO = "veracode"
-# Actions runs in the central repo: total_count first, then one JSON string per
-# run (display title + name) so a run can be matched to the repo it scans.
 _RUNS_JQ = '.total_count, (.workflow_runs[] | ((.display_title // "") + " " + (.name // "")) | @json)'
-# Check runs: only the completion times of runs named veracode*, nothing else
-# (check output can contain arbitrary text).
 _CHECK_RUNS_JQ = (
     r'.check_runs[] | select((.name // "") | ascii_downcase | test("^\\s*veracode"))'
     ' | .completed_at // empty'
@@ -199,8 +184,6 @@ COST_READ = CallCost(points=1)
 COST_SEARCH = CallCost(points=1, search=True)
 COST_WRITE = CallCost(points=5, mutation=True)
 COST_CONTENT = CallCost(points=5, content=True, mutation=True)
-# REST PATCH state=closed: a mutation, but it creates no content, so it is not
-# charged against the content/minute and content/hour budgets.
 COST_CLOSE = CallCost(points=5, mutation=True, close=True)
 
 
@@ -208,7 +191,6 @@ class Aborted(Exception):
     """Raised inside a worker when the run is stopping (Ctrl-C)."""
 
 
-# Set on Ctrl-C. Workers stop before their next write; waits wake up early.
 STOP = threading.Event()
 
 
@@ -359,7 +341,6 @@ class CreateGate:
     def wait(self, log: "RepoLogger", recheck=None) -> bool:
         """Blocks until this caller may write. Returns False (slot not used) if
         recheck() says the write is no longer wanted."""
-        # Lock is deliberately held across the sleep: creations must be serial.
         with self._lock:
             check_stop()
             with self._count_lock:
@@ -419,7 +400,6 @@ class InflightTracker:
         self.grace = grace
         self._wait_lock = threading.Lock()  # one waiter at a time
         self._lock = threading.Lock()  # guards _reserved
-        # repo -> (org, confirmed_at); confirmed_at None while the write is pending
         self._reserved: dict[str, tuple[str, float | None]] = {}
 
     def _active_runs(self, org: str) -> tuple[int, list[str]] | None:
@@ -457,7 +437,6 @@ class InflightTracker:
                 if r_org.lower() != org.lower() or confirmed is None:
                     continue
                 if now - confirmed >= self.grace or any(repo.lower() in t for t in titles):
-                    # Its run is visible (or should be by now): stop double counting.
                     del self._reserved[repo]
             pending = sum(1 for r_org, _ in self._reserved.values() if r_org.lower() == org.lower())
         return total + pending
@@ -543,7 +522,6 @@ class OrgStats:
     commented: int = 0
     skipped_no_issues: int = 0
     deleted: int = 0
-    # create/comment write failures (create mode)
     failed: int = 0
     would_close: int = 0
     needs_enable: int = 0
@@ -789,8 +767,6 @@ def _run_subprocess(
             args,
             capture_output=True,
             text=True,
-            # gh always emits UTF-8. Without this, Windows decodes with the
-            # ANSI code page and an undecodable byte leaves stdout as None.
             encoding="utf-8",
             errors="replace",
             env=env,
@@ -887,8 +863,6 @@ def gh_call(
         success, stdout, stderr = _run_subprocess(args, ctx.env, timeout=timeout)
 
         if success:
-            # Only GraphQL can fail with exit 0. REST bodies (check runs,
-            # commit messages, titles) may mention rate limits harmlessly.
             silent = _graphql_error_text(stdout) if _is_graphql_call(args) else None
             if silent is None:
                 return True, stdout, stderr
@@ -940,7 +914,6 @@ def gh_call(
             _sleep(30)
 
         if STOP.is_set():
-            # Stopping: do not keep a worker retrying through a back-off.
             return False, stdout, stderr
 
     return False, "", ""
@@ -1115,7 +1088,6 @@ def fetch_repos(org: str, limit: int, ctx: GhContext) -> list[dict] | None:
     return result
 
 
-# Same shape as _REPO_JQ, from the REST repo object.
 _ONE_REPO_JQ = (
     "{nameWithOwner: .full_name, hasIssuesEnabled: .has_issues, "
     "primaryLanguage: (.language // \"N/A\"), isArchived: .archived, "
@@ -1324,8 +1296,6 @@ def create_trigger_issue(name: str, ctx: GhContext, log: RepoLogger) -> str:
                 return "created" if verified else "created_unverified"
 
             if not _retryable_write_failure(stdout, stderr):
-                # A 5xx or dropped connection may still have stored the issue.
-                # Auth/permission failures cannot have.
                 if not _is_auth_failure(stderr + stdout) and landed_anyway("error"):
                     return "created"
                 log.log("Failed to create issue.")
@@ -1347,7 +1317,6 @@ def create_trigger_issue(name: str, ctx: GhContext, log: RepoLogger) -> str:
                 log.log(f"Issue #{existing[0]} exists despite the error. Not creating another.")
                 return "created"
     except Exception:
-        # Crash or Ctrl-C after a create was sent: report what really happened.
         if attempted and landed_anyway("interruption"):
             return "created"
         raise
@@ -1390,9 +1359,6 @@ def comment_trigger_issue(name: str, issue: int, ctx: GhContext, log: RepoLogger
     """Comments ISSUE_BODY on an existing trigger issue to re-trigger the scan.
     Same no-blind-retry rule as create_trigger_issue: a duplicate comment would
     start a duplicate scan. Returns the CSV action string."""
-    # Margin covers clock skew between this machine and GitHub. A matching
-    # comment from anyone else in that window has already triggered a scan,
-    # so treating it as done is correct.
     since_ts = time.time() - COMMENT_SINCE_MARGIN_SECONDS
 
     for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
@@ -1575,7 +1541,6 @@ class IssuesToggle:
             self.needs_restore = True
             return True
         if _retryable_write_failure(out, err):
-            # A timeout or rate-limit response may still have landed.
             if read_has_issues(self.name, self.ctx) is not False:
                 self.log.warn("Enable errored but Issues may now be on. Restoring.")
                 self.needs_restore = True
@@ -1714,11 +1679,6 @@ def _process_delete_repo(
     def body() -> str:
         check_stop()
         lookup = {"author": opts.issue_author, "match_body": opts.match_body}
-        # On a repo with Issues disabled the LIST endpoint answers 200 [] even
-        # when issues exist (only single-issue GETs return 410), so an empty
-        # list proves nothing there: a disabled repo is always enabled, listed,
-        # closed and restored. Repos listed as enabled are listed first; a 410
-        # (Issues turned off since the repo listing) falls back to the toggle.
         nums: list[int] | None = None
         needs_toggle = not issues_enabled
         if not needs_toggle:
@@ -1841,7 +1801,6 @@ def _process_create_repo(
         try:
             last_check = get_last_veracode_check(name, default_branch, ctx)
         except CheckLookupError as exc:
-            # Fail closed: an unknown scan date must not trigger a scan.
             log.warn(f"Could not determine the last Veracode check ({exc}). Skipping.")
             deltas["stale_check_failed"] = 1
             return RepoResult(
@@ -2008,7 +1967,6 @@ def _org_row(org: str, action: str) -> dict:
     return {"org": org, "repo": "", "action": action}
 
 
-# Cells starting with these are run as formulas by Excel/Sheets.
 _FORMULA_PREFIXES = ("=", "+", "-", "@", chr(9), chr(13))
 
 
@@ -2033,8 +1991,6 @@ def _write_row(csv_writer: csv.DictWriter, csv_file, csv_lock: threading.Lock, r
         csv_file.flush()
 
 
-# Rows with these actions are done; --resume skips the repo. A "_restore_failed"
-# suffix keeps the base action's meaning (the restore needs manual cleanup).
 TERMINAL_ACTIONS = frozenset({
     "deleted", "no_issues_found", "skipped_archived", "skipped_veracode_profile_exists",
     "created", "created_unverified", "commented_existing", "skipped_existing_issue",
@@ -2131,7 +2087,6 @@ def _drive_workers(
         consumed: set = set()
         while pending:
             try:
-                # Short timeout keeps Ctrl-C responsive on Windows.
                 done, pending = wait_futures(pending, timeout=0.5, return_when=FIRST_COMPLETED)
                 for future in done:
                     if not future.cancelled() and future not in consumed:
@@ -2632,7 +2587,6 @@ def main() -> None:
         print("Warning: --stale-days is ignored in delete mode.", file=sys.stderr)
     _warn_mode_flags(args)
 
-    # Settle the audit CSV before any GitHub call: never clobber a previous run.
     fieldnames = DELETE_FIELDNAMES if args.delete else CREATE_FIELDNAMES
     resume_done: set[str] = set()
     if args.resume:
@@ -2831,12 +2785,10 @@ def main() -> None:
         if targets is not None:
             repos, missing = resolve_targets(org, targets, args.repo_limit, ctx, resume_done)
             if repos is not None and not repos and missing and not check_org_access(org, ctx):
-                # Every target 404'd because the org itself is out of reach.
                 repos, missing, org_action = None, [], "org_inaccessible"
         else:
             repos = fetch_repos(org, args.repo_limit, ctx)
         if repos is None:
-            # Only now spend a call to tell "no access" from "list failed".
             action = org_action or ("org_list_failed" if check_org_access(org, ctx) else "org_inaccessible")
             print(f"  Error: {action} for '{org}'. Continuing with the next org.", file=sys.stderr)
             _write_row(csv_writer, csv_file, csv_lock, _org_row(org, action))

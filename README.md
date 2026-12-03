@@ -76,7 +76,7 @@ gh --version      # GitHub CLI v2+
 python --version  # Python 3.9+
 ```
 
-Stdlib only by default. GitHub App auth needs `pip install "PyJWT[crypto]"`. `--veracode-skip-existing` additionally requires:
+Stdlib only by default. GitHub App auth needs `pip install "PyJWT[crypto]>=2.15.1"`. `--veracode-skip-existing` additionally requires:
 
 ```bash
 pip install veracode-api-signing requests
@@ -93,7 +93,7 @@ export GITHUB_APP_ID=123456
 export GITHUB_APP_PRIVATE_KEY="$(cat app.private-key.pem)"
 ```
 
-`GITHUB_APP_PRIVATE_KEY` takes the PEM text, the PEM on one line with `\n`, or a path to the `.pem` file. The script signs a JWT, looks up each org's installation (`GET /orgs/{org}/installation`), mints a 1-hour installation token per org and caches it, renewing 10 minutes before expiry. Orgs where the App is not installed (or suspended) are reported and skipped; the run continues. Needs `pip install "PyJWT[crypto]"`. Each `gh` call gets that org's token in `GH_TOKEN` / `GH_ENTERPRISE_TOKEN`, so no `gh auth login` is needed (GHES and GHE.com included, via `--hostname`). An org without the App gets an `app_not_installed` CSV row and counts as a failure. Issues are opened by `<app-slug>[bot]`.
+`GITHUB_APP_PRIVATE_KEY` takes the PEM text, the PEM on one line with `\n`, or a path to the `.pem` file. The script signs a JWT, looks up each org's installation (`GET /orgs/{org}/installation`), mints a 1-hour installation token per org and caches it, renewing 10 minutes before expiry. Orgs where the App is not installed (or suspended) are reported and skipped; the run continues. Needs `pip install "PyJWT[crypto]>=2.15.1"`. Each `gh` call gets that org's token in `GH_TOKEN` / `GH_ENTERPRISE_TOKEN`, so no `gh auth login` is needed (GHES and GHE.com included, via `--hostname`). An org without the App gets an `app_not_installed` CSV row and counts as a failure. Issues are opened by `<app-slug>[bot]`.
 
 |Permission|Access|Why|
 |---|---|---|

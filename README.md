@@ -234,9 +234,9 @@ Creating hundreds of issues at once queues hundreds of Actions jobs. Those jobs 
 
 `--max-inflight` is the ceiling on runs queued or running at once. One `Veracode All Scans` trigger starts several runs (static, SCA, IaC), so 30 runs is roughly 10 repos at a time. Set it near your Actions concurrent-job entitlement. If policy scans wait for completion and a scan can approach 6 hours, keep it on.
 
-Both count queued and in-progress Actions runs in the org's central repo (`--central-repo`, default `veracode`), where the Workflow App runs every scan, plus slots this run has taken whose run is not visible yet (counted as waiting for a runner, up to 5 minutes; a run whose title contains `org/repo` is matched to its slot sooner). Each poll is two Actions API reads per org (60s interval). Slots are reserved atomically before the create and given back if nothing was written, so parallel workers cannot overshoot. Each org has its own slots, so a full org never blocks another one. If the Actions API errors, the queue is treated as full (fail closed); after 30 minutes of errors, or 7 hours waiting on a full queue, that repo is recorded as `failed_inflight_wait`. Runs held by a `concurrency` group or an environment approval (`pending`, `waiting`) are not counted.
+Both count queued and in-progress Actions runs in the org's central repo (`--central-repo`, default `veracode`), where the Workflow App runs every scan, plus slots this run has taken whose run is not visible yet (counted as waiting for a runner, up to 5 minutes; a run whose title contains `org/repo` is matched to its slot sooner). Each poll is two Actions API reads per org (60s interval). Slots are reserved atomically before the create and given back if nothing was written, so parallel workers cannot overshoot. Each org has its own slots, so a full org never blocks another one. If the Actions API errors, the queue is treated as full (fail closed). After 30 minutes of errors, or 7 hours waiting on a full queue, that repo is recorded as `failed_inflight_wait`, and so is every remaining repo in that org without waiting again, so one broken org cannot hold a `--parallel-orgs` slot for days. A central repo that doesn't exist or can't be read (HTTP 404/403) stops that org's creates at once with a message naming `--central-repo`. `--resume` retries those repos later. Runs held by a `concurrency` group or an environment approval (`pending`, `waiting`) are not counted, and jobs waiting for a runner inside a run that has already started are not counted either, so `--max-queued` is approximate.
 
-Throughput: the global `--create-interval` caps a run at about 140 triggers/hour. Runner capacity is usually the tighter limit, especially when policy scans wait for completion; `--parallel-orgs` keeps that time busy by triggering in another org while one org's runners are full.
+Throughput: the global `--create-interval` caps a run at about 140 triggers/hour (the startup line prints the ceiling). Runner capacity is usually the tighter limit, especially when policy scans wait for completion; `--parallel-orgs` keeps that time busy by triggering in another org while one org's runners are full. At most 40 `gh` calls run at once across all orgs and workers, under GitHub's limit of 100 concurrent requests.
 
 ---
 
@@ -246,7 +246,7 @@ Use it when the policy scan step in the central `veracode` repo runs with `waitF
 
 What changes:
 
-- **Repos with a static scan still running are skipped** (`skipped_scan_in_progress`). The Workflow App uploads with `-deleteincompletescan 2`, which deletes any scan that is not finished, so re-triggering such a repo would throw away the running scan. The script reads the Veracode application list once at startup (same API and credentials as `--veracode-skip-existing`) and checks each app's latest static scan status. These rows are not final: `--resume` or a later run picks them up again. `--ignore-scans-in-progress` turns the check off.
+- **Repos with a static scan still running are skipped** (`skipped_scan_in_progress`). The Workflow App uploads with `-deleteincompletescan 2`, which deletes any scan that is not finished, so re-triggering such a repo would throw away the running scan. The script reads the Veracode application list once at startup (same API and credentials as `--veracode-skip-existing`) to skip known running scans early, then asks again for that one profile right before creating the issue, because scans start during long runs. Any static status other than a finished or stuck one (published, results ready, analysis errors, cancelled, pre-scan failed, deleted, created, incomplete, module selection required) counts as running, so a status the script doesn't know never gets a scan deleted. If that last lookup fails, the repo is recorded as `failed_scan_status_check` and not triggered. Neither row is final: `--resume` or a later run picks them up again. `--ignore-scans-in-progress` turns the check off.
 - **A green check run means "uploaded", not "scanned".** Results, policy pass/fail and findings issues come from the Veracode platform, not from the run.
 - **`--stale-days`** counts a repo as scanned when its Veracode check run completed, which in this mode is when the upload finished.
 
@@ -487,6 +487,7 @@ A new `vcbaseline-<mode>[-dryrun]-<timestamp>.csv` is written to the working dir
 | `dry_run_needs_issues_enabled` | `--dry-run` only. Would have enabled Issues first. |
 | `skipped_veracode_profile_exists` | Profile already exists on the Veracode platform |
 | `skipped_scan_in_progress` | `--no-wait` only. The repo's Veracode static scan is still running; a new upload would delete it. Not final for `--resume`. |
+| `failed_scan_status_check` | `--no-wait` only. The scan-status lookup right before the create failed, so nothing was created. Not final for `--resume`. |
 | `skipped_recent_check` | Veracode check found within `--stale-days` |
 | `skipped_existing_issue` | Open trigger issue already exists (default, without `--rescan-existing`) |
 | `skipped_archived` | Repository is archived |
@@ -496,7 +497,7 @@ A new `vcbaseline-<mode>[-dryrun]-<timestamp>.csv` is written to the working dir
 | `failed_create_restore_failed` | Creation failed AND the issues-disabled state could not be restored |
 | `failed_query_issues` | Could not check for existing issues; creation skipped to prevent duplicates |
 | `failed_stale_check` | `--stale-days` only. The last-scan lookup failed; the repo was not triggered. |
-| `failed_inflight_wait` | `--max-inflight` only. Gave up waiting for an in-flight slot (Actions API errors for 30 min, or a full queue for 7 h). |
+| `failed_inflight_wait` | `--max-queued` / `--max-inflight` only. Gave up waiting for runner capacity (central repo missing or unreadable, Actions API errors for 30 min, or a full queue for 7 h); the org's remaining repos fail the same way at once. Not final for `--resume`. |
 
 #### Delete Mode
 

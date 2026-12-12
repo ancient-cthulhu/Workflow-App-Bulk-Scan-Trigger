@@ -24,6 +24,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Any
 
 ISSUE_TITLE = "Veracode Baseline Scans"
 ISSUE_BODY = "Veracode All Scans"
@@ -74,11 +75,11 @@ VERACODE_PAGE_SIZE = 500
 VERACODE_TIMEOUT = 60
 VERACODE_MAX_RETRIES = 3
 VERACODE_RETRY_SLEEP = 5
-STATIC_RUNNING_STATUSES = frozenset({
-    "SCAN_SUBMITTED", "IN_QUEUE", "IN_PROGRESS", "SCAN_IN_PROGRESS",
-    "SCAN_IN_PROGRESS_PARTIAL_RESULTS_READY", "VERIFYING_RESULTS", "INTERNAL_REVIEW",
-    "SUBMITTED_FOR_NTO_PRE_SCAN", "PRE_SCAN_COMPLETE", "STATIC_VALIDATING_UPLOAD",
-    "SCAN_REQUESTED", "PROMOTE_IN_PROGRESS", "STOPPING", "PAUSING",
+STATIC_IDLE_STATUSES = frozenset({
+    "PUBLISHED", "PUBLISHED_TO_VENDOR", "PUBLISHED_TO_ENTERPRISE", "PUBLISHED_TO_ENTERPRISEINT",
+    "RESULTS_READY", "ANALYSIS_ERRORS", "SCAN_CANCELED", "PRE_SCAN_FAILED", "PRE_SCAN_CANCELED",
+    "NTO_PRE_SCAN_CANCELED", "DELETED", "UNPUBLISHED", "PARTIAL_UNPUBLISH",
+    "CREATED", "INCOMPLETE", "MODULE_SELECTION_REQUIRED",
 })
 # 7th character of the 8-character API key id prefix (e.g. "vera01ei-...").
 # Ids without a prefix are commercial.
@@ -148,6 +149,13 @@ _DEFAULT_CENTRAL_REPO = "veracode"
 # Actions runs in the central repo: total_count first, then one JSON string per
 # run (display title + name) so a run can be matched to the repo it scans.
 _RUNS_JQ = '.total_count, (.workflow_runs[] | ((.display_title // "") + " " + (.name // "")) | @json)'
+
+
+def _names_repo(title: str, repo: str) -> bool:
+    pattern = r"(?<![\w.-])" + re.escape(repo.lower()) + r"(?![\w.-])"
+    return re.search(pattern, title.lower()) is not None
+
+
 # Check runs: only the completion times of runs named veracode*, nothing else
 # (check output can contain arbitrary text).
 _CHECK_RUNS_JQ = (
@@ -431,6 +439,7 @@ class InflightTracker:
         self.grace = grace
         self._locks_guard = threading.Lock()
         self._wait_locks: dict[str, threading.Lock] = {}
+        self._gave_up: dict[str, str] = {}
         self._lock = threading.Lock()  # guards _reserved
         # repo -> (org, confirmed_at); confirmed_at None while the write is pending
         self._reserved: dict[str, tuple[str, float | None]] = {}
@@ -443,13 +452,14 @@ class InflightTracker:
         with self._locks_guard:
             return self._wait_locks.setdefault(org.lower(), threading.Lock())
 
-    def _active_runs(self, org: str) -> tuple[int, int, list[str]] | None:
-        """(queued, in_progress, run titles) in the central repo, or None on
-        any API/parse error."""
+    def _active_runs(self, org: str) -> tuple[int, int, list[str]] | str | None:
+        """(queued, in_progress, run titles) in the central repo, an error
+        string when the repo is missing or unreadable, or None on any other
+        API/parse error."""
         counts: dict[str, int] = {}
         titles: list[str] = []
         for status in ("queued", "in_progress"):
-            ok, out, _ = gh_call(
+            ok, out, err = gh_call(
                 [
                     "gh", "api", f"repos/{org}/{self.central_repo}/actions/runs",
                     "-X", "GET",
@@ -461,6 +471,8 @@ class InflightTracker:
                 cost=COST_READ,
             )
             if not ok:
+                if ("HTTP 404" in err or "HTTP 403" in err) and not _is_rate_limited(err):
+                    return err.strip()[:200]
                 return None
             lines = out.splitlines()
             try:
@@ -479,7 +491,7 @@ class InflightTracker:
             for repo, (r_org, confirmed) in list(self._reserved.items()):
                 if r_org.lower() != org.lower() or confirmed is None:
                     continue
-                if now - confirmed >= self.grace or any(repo.lower() in t for t in titles):
+                if now - confirmed >= self.grace or any(_names_repo(t, repo) for t in titles):
                     del self._reserved[repo]
             pending = sum(1 for r_org, _ in self._reserved.values() if r_org.lower() == org.lower())
         return queued + running + pending, queued + pending
@@ -490,25 +502,35 @@ class InflightTracker:
         return not (self.max_queued > 0 and waiting >= self.max_queued)
 
     def reserve(self, org: str, repo: str, log: "RepoLogger") -> bool:
-        """Take a slot for repo. False if the wait timed out (nothing reserved)."""
+        """Take a slot for repo. False if the wait timed out (nothing reserved).
+        Once one repo times out, or the central repo is missing or unreadable,
+        the org's remaining repos fail at once instead of each waiting again."""
         if not self.enabled:
             return True
         where = f"{org}/{self.central_repo}"
         with self._wait_lock(org):
+            reason = self._gave_up.get(org.lower())
+            if reason:
+                log.warn(f"{reason} Not waiting again for this org.")
+                return False
             start = time.monotonic()
             first_error: float | None = None
             while True:
                 check_stop()
                 runs = self._active_runs(org)
                 now = time.monotonic()
+                if isinstance(runs, str):
+                    return self._give_up(
+                        org, log,
+                        f"Cannot read Actions runs in {where} ({runs}). Check --central-repo "
+                        "and the token's Actions read access, or pass --max-inflight 0 --max-queued 0.",
+                    )
                 if runs is None:
                     first_error = now if first_error is None else first_error
                     if now - first_error >= self.error_timeout:
-                        log.warn(
-                            f"Could not read Actions runs in {where} for "
-                            f"{self.error_timeout:.0f}s. Giving up on this repo."
+                        return self._give_up(
+                            org, log, f"Could not read Actions runs in {where} for {self.error_timeout:.0f}s.",
                         )
-                        return False
                     log.warn(f"Could not read Actions runs in {where}. Treating as busy.")
                 else:
                     first_error = None
@@ -524,9 +546,15 @@ class InflightTracker:
                         limits.append(f"{waiting} waiting for a runner (cap {self.max_queued})")
                     log.log(f"{where}: {', '.join(limits)}. Waiting {self.poll_seconds:.0f}s.")
                 if now - start >= self.max_wait:
-                    log.warn(f"Waited {self.max_wait:.0f}s for an in-flight slot. Giving up on this repo.")
-                    return False
+                    return self._give_up(
+                        org, log, f"Waited {self.max_wait:.0f}s in {where} for runner capacity.",
+                    )
                 _sleep(self.poll_seconds)
+
+    def _give_up(self, org: str, log: "RepoLogger", reason: str) -> bool:
+        self._gave_up[org.lower()] = reason
+        log.warn(f"{reason} Giving up on this repo and the org's remaining repos.")
+        return False
 
     def confirm(self, repo: str) -> None:
         """The write landed: keep the slot until its run shows up."""
@@ -809,7 +837,20 @@ def maybe_pause_for_rate_limit(ctx: GhContext) -> None:
             _sleep(sleep_for)
 
 
+GH_MAX_CONCURRENT = 40
+_GH_SLOTS = threading.BoundedSemaphore(GH_MAX_CONCURRENT)
+
+
 def _run_subprocess(
+    args: list[str],
+    env: dict[str, str],
+    timeout: int = SUBPROCESS_TIMEOUT,
+) -> tuple[bool, str, str]:
+    with _GH_SLOTS:
+        return _run_subprocess_unbounded(args, env, timeout)
+
+
+def _run_subprocess_unbounded(
     args: list[str],
     env: dict[str, str],
     timeout: int = SUBPROCESS_TIMEOUT,
@@ -998,13 +1039,72 @@ class VeracodeInventory:
 
 
 def _static_scan_running(app: dict) -> bool:
-    for scan in app.get("scans") or []:
-        if (scan.get("scan_type") or "").upper() == "STATIC":
-            return (scan.get("status") or "").upper() in STATIC_RUNNING_STATUSES
-    return False
+    return any(
+        (scan.get("status") or "").upper() not in STATIC_IDLE_STATUSES
+        for scan in app.get("scans") or []
+        if (scan.get("scan_type") or "").upper() == "STATIC"
+    )
 
 
-def fetch_veracode_inventory(region: str, require_profiles: bool = True) -> VeracodeInventory:
+@dataclass
+class _VeracodeClient:
+    requests: Any
+    auth: Any
+    base_url: str
+    headers: dict = field(default_factory=lambda: {"User-Agent": "vcbaseline-trigger-script"})
+
+    def get(self, path: str, params: dict, what: str) -> dict:
+        requests = self.requests
+        url = f"{self.base_url}/{path}"
+        last_exc: Exception | None = None
+        response = None
+        for attempt in range(1, VERACODE_MAX_RETRIES + 1):
+            try:
+                response = requests.get(
+                    url, auth=self.auth, headers=self.headers, params=params,
+                    timeout=VERACODE_TIMEOUT,
+                )
+                if response.status_code == 429 or response.status_code >= 500:
+                    if attempt == VERACODE_MAX_RETRIES:
+                        break
+                    retry_after = response.headers.get("Retry-After")
+                    try:
+                        sleep_for = int(retry_after) if retry_after else VERACODE_RETRY_SLEEP * attempt
+                    except ValueError:
+                        sleep_for = VERACODE_RETRY_SLEEP * attempt
+                    print(
+                        f"  Veracode HTTP {response.status_code} on {what} "
+                        f"(attempt {attempt}/{VERACODE_MAX_RETRIES}). "
+                        f"Retrying in {sleep_for}s...",
+                        file=sys.stderr,
+                    )
+                    time.sleep(sleep_for)
+                    continue
+                break
+            except requests.RequestException as exc:
+                last_exc = exc
+                print(
+                    f"  Veracode request error on {what} "
+                    f"(attempt {attempt}/{VERACODE_MAX_RETRIES}): {exc}",
+                    file=sys.stderr,
+                )
+                if attempt < VERACODE_MAX_RETRIES:
+                    time.sleep(VERACODE_RETRY_SLEEP * attempt)
+
+        if response is None:
+            raise VeracodeError(f"Veracode request failed after retries: {last_exc}")
+        if not response.ok:
+            raise VeracodeError(
+                f"Veracode API returned HTTP {response.status_code}: "
+                f"{response.text[:200]}"
+            )
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise VeracodeError(f"Failed to parse Veracode response: {exc}") from exc
+
+
+def _veracode_client(region: str) -> _VeracodeClient:
     try:
         import requests
         from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
@@ -1025,9 +1125,41 @@ def fetch_veracode_inventory(region: str, require_profiles: bool = True) -> Vera
             "No Veracode credentials found. Set VERACODE_API_KEY_ID/"
             "VERACODE_API_KEY_SECRET env vars or create ~/.veracode/credentials"
         )
+    return _VeracodeClient(requests, RequestsAuthPluginVeracodeHMAC(), base_url)
 
-    auth = RequestsAuthPluginVeracodeHMAC()
-    headers = {"User-Agent": "vcbaseline-trigger-script"}
+
+class ScanGuard:
+    """--no-wait: repos whose Veracode static scan is still running. The
+    startup list is a cheap first filter; running_now() asks again right
+    before a trigger, because scans start during long runs."""
+
+    def __init__(self, client: _VeracodeClient | None, snapshot: set[str]) -> None:
+        self.client = client
+        self.snapshot = snapshot
+
+    def __contains__(self, profile: str) -> bool:
+        return profile in self.snapshot
+
+    def running_now(self, profile: str) -> bool | None:
+        """True/False, or None if the lookup failed."""
+        if self.client is None:
+            return profile in self.snapshot
+        try:
+            data = self.client.get("applications", {"name": profile, "size": 50}, f"lookup of {profile}")
+        except VeracodeError:
+            return None
+        apps = (data.get("_embedded") or {}).get("applications") or []
+        return any(
+            ((app.get("profile") or {}).get("name") or "").strip().lower() == profile and _static_scan_running(app)
+            for app in apps
+        )
+
+
+def fetch_veracode_inventory(
+    region: str, require_profiles: bool = True, client: _VeracodeClient | None = None,
+) -> VeracodeInventory:
+    client = client or _veracode_client(region)
+    base_url = client.base_url
     profile_names: set[str] = set()
     scanning: set[str] = set()
     page = 0
@@ -1036,57 +1168,7 @@ def fetch_veracode_inventory(region: str, require_profiles: bool = True) -> Vera
     print(f"Fetching Veracode application profiles from {base_url}...")
 
     while True:
-        url = f"{base_url}/applications"
-        params = {"page": page, "size": VERACODE_PAGE_SIZE}
-
-        last_exc: Exception | None = None
-        response = None
-        for attempt in range(1, VERACODE_MAX_RETRIES + 1):
-            try:
-                response = requests.get(
-                    url, auth=auth, headers=headers, params=params,
-                    timeout=VERACODE_TIMEOUT,
-                )
-                if response.status_code == 429 or response.status_code >= 500:
-                    if attempt == VERACODE_MAX_RETRIES:
-                        break  # no point sleeping before giving up
-                    retry_after = response.headers.get("Retry-After")
-                    try:
-                        sleep_for = int(retry_after) if retry_after else VERACODE_RETRY_SLEEP * attempt
-                    except ValueError:
-                        sleep_for = VERACODE_RETRY_SLEEP * attempt
-                    print(
-                        f"  Veracode HTTP {response.status_code} on page {page} "
-                        f"(attempt {attempt}/{VERACODE_MAX_RETRIES}). "
-                        f"Retrying in {sleep_for}s...",
-                        file=sys.stderr,
-                    )
-                    time.sleep(sleep_for)
-                    continue
-                break
-            except requests.RequestException as exc:
-                last_exc = exc
-                print(
-                    f"  Veracode request error on page {page} "
-                    f"(attempt {attempt}/{VERACODE_MAX_RETRIES}): {exc}",
-                    file=sys.stderr,
-                )
-                if attempt < VERACODE_MAX_RETRIES:
-                    time.sleep(VERACODE_RETRY_SLEEP * attempt)
-
-        if response is None:
-            raise VeracodeError(f"Veracode request failed after retries: {last_exc}")
-
-        if not response.ok:
-            raise VeracodeError(
-                f"Veracode API returned HTTP {response.status_code}: "
-                f"{response.text[:200]}"
-            )
-
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise VeracodeError(f"Failed to parse Veracode response: {exc}") from exc
+        data = client.get("applications", {"page": page, "size": VERACODE_PAGE_SIZE}, f"page {page}")
 
         embedded = data.get("_embedded") or {}
         apps = embedded.get("applications") or []
@@ -1227,6 +1309,7 @@ def resolve_targets(
 
     missing: list[tuple[str, str]] = []
     for n in exact:
+        check_stop()
         full = f"{org}/{n}"
         if n.lower() in have or full.lower() in skip:
             continue
@@ -1846,7 +1929,7 @@ def _process_create_repo(
     inflight: InflightTracker,
     dry_run: bool,
     rescan_existing: bool = False,
-    scanning: set[str] | None = None,
+    scanning: ScanGuard | set[str] | None = None,
 ) -> RepoResult:
     name = repo["nameWithOwner"]
     issues_enabled = repo["hasIssuesEnabled"]
@@ -2011,8 +2094,22 @@ def _process_create_repo(
                 return action
             inside: dict[str, str | None] = {}
 
+            def scan_recheck() -> str | None:
+                if not isinstance(scanning, ScanGuard):
+                    return None
+                running = scanning.running_now(build_veracode_profile_name(name))
+                if running is None:
+                    log.warn("Could not re-check the Veracode scan status. Skipping so a running scan is not deleted.")
+                    deltas["query_failed"] = 1
+                    return "failed_scan_status_check"
+                if running:
+                    log.log("Veracode static scan started while waiting. Skipping (a new upload would delete it).")
+                    deltas["skipped_scanning"] = 1
+                    return "skipped_scan_in_progress"
+                return None
+
             def gate_check() -> bool:
-                inside["action"] = recheck()  # once more, right before writing
+                inside["action"] = recheck() or scan_recheck()  # once more, right before writing
                 return inside["action"] is None
 
             if not gate.wait(log, recheck=gate_check):
@@ -2087,6 +2184,9 @@ def _write_row(csv_writer: csv.DictWriter, csv_file, csv_lock: threading.Lock, r
     loses nothing."""
     safe = {key: _csv_safe(value) for key, value in row.items()}
     with csv_lock:
+        if csv_file.closed:
+            print(f"Not in CSV (aborted): {row.get('repo') or row.get('org')} {row.get('action')}", file=sys.stderr)
+            return
         csv_writer.writerow(safe)
         csv_file.flush()
 
@@ -2300,7 +2400,7 @@ def run_create_mode(
     inflight: InflightTracker,
     dry_run: bool,
     rescan_existing: bool = False,
-    scanning: set[str] | None = None,
+    scanning: ScanGuard | set[str] | None = None,
 ) -> OrgStats:
     check_veracode = veracode_profiles is not None
 
@@ -2373,7 +2473,10 @@ def _run_orgs(
     def task(index: int, org: str) -> None:
         if STOP.is_set():
             return
-        print_org_header(org, index + 1, total)
+        if parallel > 1 and total > 1:
+            print(f"\n# Starting org {index + 1}/{total}: {org}")
+        else:
+            print_org_header(org, index + 1, total)
         try:
             results[index] = run_org(org, csv_writer, csv_file)
         except Aborted:
@@ -2615,7 +2718,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Do not create a new issue while N Actions runs are queued or running in "
             f"the org's central repo (see --central-repo; default: {DEFAULT_MAX_INFLIGHT}, "
-            "0 = off). Stops Actions jobs aging out past the 6h job / GITHUB_TOKEN lifetime."
+            "0 = off). A ceiling; --max-queued does the runner-aware pacing."
         ),
     )
     parser.add_argument(
@@ -2626,7 +2729,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Do not create a new issue while N runs in the org's central repo are "
             "waiting for a runner, so triggers follow runner capacity "
-            f"(default: {DEFAULT_MAX_QUEUED}, 0 = off)."
+            f"(approximate: counts run-level status; default: {DEFAULT_MAX_QUEUED}, 0 = off)."
         ),
     )
     parser.add_argument(
@@ -2940,7 +3043,7 @@ def main() -> None:
     total_orgs = len(orgs)
 
     veracode_profiles: set[str] | None = None
-    scanning: set[str] | None = None
+    scanning: ScanGuard | None = None
     use_veracode = args.veracode_skip_existing
     check_scanning = args.no_wait and not args.ignore_scans_in_progress and not args.delete
     if use_veracode or check_scanning:
@@ -2951,14 +3054,21 @@ def main() -> None:
             print(f"Warning: {region_warning}", file=sys.stderr)
         args.veracode_region = region
         try:
-            inventory = fetch_veracode_inventory(region, require_profiles=use_veracode)
+            client = _veracode_client(region)
+            inventory = fetch_veracode_inventory(region, require_profiles=use_veracode, client=client)
         except VeracodeError as exc:
             hint = " (or pass --ignore-scans-in-progress)" if check_scanning and not use_veracode else ""
             sys.exit(f"Error: Veracode profile fetch failed: {exc}{hint}")
         if use_veracode:
             veracode_profiles = inventory.profiles
         if check_scanning:
-            scanning = inventory.scanning
+            scanning = ScanGuard(client, inventory.scanning)
+            if not inventory.profiles:
+                print(
+                    "Warning: Veracode returned 0 application profiles, so no running scan can be "
+                    "detected up front. Check the API user's team scope and --veracode-region.",
+                    file=sys.stderr,
+                )
 
     if args.strict_orgs:
         print("\nChecking access to all organizations (--strict-orgs)...")
@@ -2984,6 +3094,7 @@ def main() -> None:
     )
     if not args.delete:
         limits = []
+        per_hour = int(min(3600 / args.create_interval if args.create_interval else 10**9, GH_CONTENT_PER_HOUR))
         if args.max_inflight:
             limits.append(f"< {args.max_inflight} runs in flight")
         if args.max_queued:
@@ -2995,7 +3106,7 @@ def main() -> None:
                 if args.batch_size else ""
             )
             + (f", only while {' and '.join(limits)} in each org's {args.central_repo} repo" if limits else "")
-            + "."
+            + f". Ceiling: about {per_hour} triggers/hour across all orgs."
         )
         if args.no_wait:
             print(
@@ -3050,6 +3161,7 @@ def main() -> None:
                 repos, missing, org_action = None, [], "org_inaccessible"
         else:
             repos = fetch_repos(org, args.repo_limit, ctx)
+        check_stop()
         if repos is None:
             # Only now spend a call to tell "no access" from "list failed".
             action = org_action or ("org_list_failed" if check_org_access(org, ctx) else "org_inaccessible")
@@ -3119,7 +3231,7 @@ def main() -> None:
     except KeyboardInterrupt:
         STOP.set()
         interrupted = True
-        print("\nInterrupted. The CSV has a row for every repo that was touched.", file=sys.stderr)
+        print("\nInterrupted. Rows that could not be written are listed above as 'Not in CSV'.", file=sys.stderr)
 
     if all_stats:
         print_multi_org_summary(

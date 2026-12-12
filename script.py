@@ -57,9 +57,10 @@ DEFAULT_CLOSE_PER_MINUTE = 40
 CLOSE_ATTEMPTS = 2
 DEFAULT_MAX_INFLIGHT = 30
 DEFAULT_MAX_QUEUED = 5
-DEFAULT_PARALLEL_ORGS = 4
-MAX_PARALLEL_ORGS = 20
+DEFAULT_PARALLEL_ORGS = 0
+DEFAULT_ORG_TURN = 3
 INFLIGHT_POLL_SECONDS = 60
+INFLIGHT_POLLS_PER_MIN = 20
 # --max-inflight: how long Actions-API errors may last before a repo gives up
 # waiting, how long a full queue may block one repo, and how long a reserved
 # slot is counted before its run must be visible in the central repo.
@@ -359,6 +360,11 @@ class CreateGate:
     between creations plus an optional batch pause. This is what stops the
     Workflow App from queueing hundreds of scans at once.
 
+    Turns rotate between orgs with a repo ready to trigger: an org gets up to
+    org_turn creates in a row, then the next waiting org goes. An org with no
+    runner capacity has nobody at the gate, so it is passed over until its
+    runs finish.
+
     Only successful creates/comments (record_success) count toward a batch.
     A caller-supplied recheck runs inside the gate, right before the write, so
     a repo that gained an issue while waiting gives its turn back."""
@@ -368,22 +374,67 @@ class CreateGate:
         interval: float,
         batch_size: int = 0,
         batch_pause: float = 0.0,
+        org_turn: int = 1,
     ) -> None:
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
         self._count_lock = threading.Lock()
+        self._busy = False
+        self._waiting: dict[str, int] = {}
+        self._order: list[str] = []
+        self._current: str | None = None
+        self._streak = 0
         self._last = 0.0
         self._count = 0
         self._pause_due = False
         self.interval = interval
         self.batch_size = batch_size
         self.batch_pause = batch_pause
+        self.org_turn = max(1, org_turn)
 
-    def wait(self, log: "RepoLogger", recheck=None) -> bool:
+    def _next_org(self) -> str | None:
+        ready = [o for o in self._order if self._waiting.get(o)]
+        if not ready:
+            return None
+        if self._current in ready and self._streak < self.org_turn:
+            return self._current
+        if self._current not in self._order:
+            return ready[0]
+        start = self._order.index(self._current)
+        for step in range(1, len(self._order) + 1):
+            org = self._order[(start + step) % len(self._order)]
+            if self._waiting.get(org):
+                return org
+        return ready[0]
+
+    def _take_turn(self, org: str) -> None:
+        with self._cond:
+            if org not in self._waiting:
+                self._order.append(org)
+                self._waiting[org] = 0
+            self._waiting[org] += 1
+            try:
+                while self._busy or self._next_org() != org:
+                    check_stop()
+                    self._cond.wait(0.5)
+                check_stop()
+            finally:
+                self._waiting[org] -= 1
+            self._busy = True
+            if org == self._current:
+                self._streak += 1
+            else:
+                self._current, self._streak = org, 1
+
+    def _end_turn(self) -> None:
+        with self._cond:
+            self._busy = False
+            self._cond.notify_all()
+
+    def wait(self, log: "RepoLogger", recheck=None, org: str = "") -> bool:
         """Blocks until this caller may write. Returns False (slot not used) if
         recheck() says the write is no longer wanted."""
-        # Lock is deliberately held across the sleep: creations must be serial.
-        with self._lock:
-            check_stop()
+        self._take_turn(org.lower())
+        try:
             with self._count_lock:
                 pause, self._pause_due = self._pause_due, False
             if pause:
@@ -401,6 +452,8 @@ class CreateGate:
                 return False
             self._last = time.monotonic()
             return True
+        finally:
+            self._end_turn()
 
     def record_success(self, log: "RepoLogger") -> None:
         with self._count_lock:
@@ -444,6 +497,7 @@ class InflightTracker:
         self._locks_guard = threading.Lock()
         self._wait_locks: dict[str, threading.Lock] = {}
         self._gave_up: dict[str, str] = {}
+        self._sleepers = 0
         self._lock = threading.Lock()  # guards _reserved
         # repo -> (org, confirmed_at); confirmed_at None while the write is pending
         self._reserved: dict[str, tuple[str, float | None]] = {}
@@ -548,12 +602,26 @@ class InflightTracker:
                         limits.append(f"{in_flight} in flight (cap {self.cap})")
                     if self.max_queued > 0:
                         limits.append(f"{waiting} waiting for a runner (cap {self.max_queued})")
-                    log.log(f"{where}: {', '.join(limits)}. Waiting {self.poll_seconds:.0f}s.")
+                    log.log(f"{where}: {', '.join(limits)}. Waiting {self._poll_delay():.0f}s.")
                 if now - start >= self.max_wait:
                     return self._give_up(
                         org, log, f"Waited {self.max_wait:.0f}s in {where} for runner capacity.",
                     )
-                _sleep(self.poll_seconds)
+                with self._locks_guard:
+                    self._sleepers += 1
+                try:
+                    _sleep(self._poll_delay())
+                finally:
+                    with self._locks_guard:
+                        self._sleepers -= 1
+
+    def _poll_delay(self) -> float:
+        """Every waiting org polls; spread them so the total stays near
+        INFLIGHT_POLLS_PER_MIN org polls per poll interval however many orgs
+        are full."""
+        with self._locks_guard:
+            waiting = self._sleepers
+        return self.poll_seconds * max(1.0, waiting / INFLIGHT_POLLS_PER_MIN)
 
     def _give_up(self, org: str, log: "RepoLogger", reason: str) -> bool:
         self._gave_up[org.lower()] = reason
@@ -624,6 +692,7 @@ class OrgStats:
     skipped_recent: int = 0
     skipped_veracode_profile: int = 0
     skipped_scanning: int = 0
+    skipped_scanned: int = 0
     created: int = 0
     commented: int = 0
     skipped_no_issues: int = 0
@@ -1332,6 +1401,16 @@ def fetch_veracode_profiles(region: str) -> set[str]:
 class VeracodeInventory:
     profiles: set[str]
     scanning: set[str]
+    scanned: set[str] = field(default_factory=set)
+
+
+def _has_completed_scan(app: dict) -> bool:
+    if app.get("last_completed_scan_date"):
+        return True
+    return any(
+        (scan.get("status") or "").upper().startswith(("PUBLISHED", "RESULTS_READY"))
+        for scan in app.get("scans") or []
+    )
 
 
 def _static_scan_running(app: dict) -> bool:
@@ -1458,6 +1537,7 @@ def fetch_veracode_inventory(
     base_url = client.base_url
     profile_names: set[str] = set()
     scanning: set[str] = set()
+    scanned: set[str] = set()
     page = 0
     total_pages: int | None = None
 
@@ -1472,9 +1552,12 @@ def fetch_veracode_inventory(
             profile = app.get("profile") or {}
             name = profile.get("name")
             if name:
-                profile_names.add(name.strip().lower())
+                key = name.strip().lower()
+                profile_names.add(key)
                 if _static_scan_running(app):
-                    scanning.add(name.strip().lower())
+                    scanning.add(key)
+                if _has_completed_scan(app):
+                    scanned.add(key)
 
         page_meta = data.get("page") or {}
         if total_pages is None:
@@ -1492,8 +1575,11 @@ def fetch_veracode_inventory(
             "skip check would match nothing and every repo would be triggered."
         )
 
-    print(f"  Loaded {len(profile_names)} unique Veracode profile name(s), {len(scanning)} with a static scan running.")
-    return VeracodeInventory(profile_names, scanning)
+    print(
+        f"  Loaded {len(profile_names)} unique Veracode profile name(s): {len(scanned)} with a "
+        f"completed scan, {len(scanning)} with a static scan running."
+    )
+    return VeracodeInventory(profile_names, scanning, scanned)
 
 
 def build_veracode_profile_name(repo_full_name: str) -> str:
@@ -2226,6 +2312,7 @@ def _process_create_repo(
     dry_run: bool,
     rescan_existing: bool = False,
     scanning: ScanGuard | set[str] | None = None,
+    scanned: set[str] | None = None,
 ) -> RepoResult:
     name = repo["nameWithOwner"]
     issues_enabled = repo["hasIssuesEnabled"]
@@ -2264,6 +2351,13 @@ def _process_create_repo(
                 _row_create(org, repo, "skipped_veracode_profile_exists", vc_exists_str),
                 log.lines, deltas,
             )
+
+    if scanned is not None and build_veracode_profile_name(name) in scanned:
+        log.log("Veracode profile already has a completed scan (--only-unscanned). Skipping.")
+        deltas["skipped_scanned"] = 1
+        return RepoResult(
+            name, _row_create(org, repo, "skipped_already_scanned", "true"), log.lines, deltas,
+        )
 
     if scanning is not None and build_veracode_profile_name(name) in scanning:
         log.log("Veracode static scan still running on the platform. Skipping (a new upload would delete it).")
@@ -2408,7 +2502,7 @@ def _process_create_repo(
                 inside["action"] = recheck() or scan_recheck()  # once more, right before writing
                 return inside["action"] is None
 
-            if not gate.wait(log, recheck=gate_check):
+            if not gate.wait(log, recheck=gate_check, org=org):
                 action = inside["action"] or "failed_query_issues"
                 return action
             check_stop()
@@ -2492,7 +2586,7 @@ def _write_row(csv_writer: csv.DictWriter, csv_file, csv_lock: threading.Lock, r
 TERMINAL_ACTIONS = frozenset({
     "deleted", "no_issues_found", "skipped_archived", "skipped_veracode_profile_exists",
     "created", "created_unverified", "commented_existing", "skipped_existing_issue",
-    "skipped_recent_check",
+    "skipped_recent_check", "skipped_already_scanned",
 })
 _RESTORE_FAILED_SUFFIX = "_restore_failed"
 
@@ -2697,13 +2791,14 @@ def run_create_mode(
     dry_run: bool,
     rescan_existing: bool = False,
     scanning: ScanGuard | set[str] | None = None,
+    scanned: set[str] | None = None,
 ) -> OrgStats:
     check_veracode = veracode_profiles is not None
 
     def worker(repo: dict) -> RepoResult:
         return _process_create_repo(
             org, repo, ctx, stale_days, veracode_profiles, gate, inflight, dry_run,
-            rescan_existing, scanning,
+            rescan_existing, scanning, scanned,
         )
 
     stats = _drive_workers(org, repos, csv_writer, csv_file, csv_lock, workers, worker)
@@ -2720,6 +2815,8 @@ def run_create_mode(
     ]
     if check_veracode:
         out.append(f"Skipped VC Profile Hits:  {stats.skipped_veracode_profile}")
+    if scanned is not None:
+        out.append(f"Skipped Already Scanned:  {stats.skipped_scanned}")
     if scanning is not None:
         out.append(f"Skipped Scans Running:    {stats.skipped_scanning}")
     if stale_days:
@@ -2816,6 +2913,7 @@ def print_multi_org_summary(
     output_file: str,
     dry_run: bool = False,
     check_scanning: bool = False,
+    only_unscanned: bool = False,
 ) -> None:
     print(f"\n{'=' * 64}")
     print("RUN SUMMARY")
@@ -2856,6 +2954,8 @@ def print_multi_org_summary(
             cols.append(("NeedEnable", ">10", lambda s: s.needs_enable))
         if check_veracode:
             cols.append(("VCProf", ">7", lambda s: s.skipped_veracode_profile))
+        if only_unscanned:
+            cols.append(("Scanned", ">7", lambda s: s.skipped_scanned))
         if check_scanning:
             cols.append(("Scanning", ">8", lambda s: s.skipped_scanning))
         if stale_days:
@@ -3034,9 +3134,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PARALLEL_ORGS,
         metavar="N",
         help=(
-            "Orgs processed at the same time, so one org waiting on its runners "
-            f"does not hold up the others (default: {DEFAULT_PARALLEL_ORGS}, "
-            f"max: {MAX_PARALLEL_ORGS}). --workers applies per org."
+            "Orgs processed at the same time (default: 0 = all). Issue creation "
+            "rotates between them (see --org-turn), so while one org waits for "
+            "its runners the others keep triggering. --workers applies per org."
+        ),
+    )
+    parser.add_argument(
+        "--org-turn",
+        type=int,
+        default=DEFAULT_ORG_TURN,
+        metavar="N",
+        help=(
+            "Issues one org may create in a row before the next org with a repo "
+            f"ready takes its turn (default: {DEFAULT_ORG_TURN})."
+        ),
+    )
+    parser.add_argument(
+        "--only-unscanned",
+        action="store_true",
+        help=(
+            "Skip repos whose Veracode profile already has a completed scan "
+            "(skipped_already_scanned). Repos without a profile, or whose profile "
+            "never finished a scan, are triggered. Also skips repos whose static "
+            "scan is running. Needs Veracode API credentials."
         ),
     )
     parser.add_argument(
@@ -3162,6 +3282,8 @@ def _warn_mode_flags(args: argparse.Namespace) -> None:
                 ("--max-inflight", args.max_inflight != DEFAULT_MAX_INFLIGHT),
                 ("--max-queued", args.max_queued != DEFAULT_MAX_QUEUED),
                 ("--no-wait", args.no_wait),
+                ("--only-unscanned", args.only_unscanned),
+                ("--org-turn", args.org_turn != DEFAULT_ORG_TURN),
                 ("--ignore-scans-in-progress", args.ignore_scans_in_progress),
                 ("--central-repo", args.central_repo != _DEFAULT_CENTRAL_REPO),
             ) if on
@@ -3203,10 +3325,12 @@ def main() -> None:
         sys.exit("Error: --max-inflight must be >= 0")
     if args.max_queued < 0:
         sys.exit("Error: --max-queued must be >= 0")
-    if not 1 <= args.parallel_orgs <= MAX_PARALLEL_ORGS:
-        sys.exit(f"Error: --parallel-orgs must be between 1 and {MAX_PARALLEL_ORGS}")
-    if args.ignore_scans_in_progress and not args.no_wait:
-        sys.exit("Error: --ignore-scans-in-progress only applies with --no-wait")
+    if args.parallel_orgs < 0:
+        sys.exit("Error: --parallel-orgs must be 0 (all) or more")
+    if args.org_turn < 1:
+        sys.exit("Error: --org-turn must be at least 1")
+    if args.ignore_scans_in_progress and not (args.no_wait or args.only_unscanned):
+        sys.exit("Error: --ignore-scans-in-progress only applies with --no-wait or --only-unscanned")
     if args.min_remaining < 0:
         sys.exit("Error: --min-remaining must be >= 0")
     if args.rl_check_every < 1:
@@ -3296,6 +3420,7 @@ def main() -> None:
         interval=args.create_interval,
         batch_size=args.batch_size,
         batch_pause=args.batch_pause,
+        org_turn=args.org_turn,
     )
     inflight = InflightTracker(
         cap=args.max_inflight, ctx=ctx, central_repo=args.central_repo, max_queued=args.max_queued,
@@ -3349,9 +3474,13 @@ def main() -> None:
 
     veracode_profiles: set[str] | None = None
     scanning: ScanGuard | None = None
+    scanned: set[str] | None = None
     use_veracode = args.veracode_skip_existing
-    check_scanning = args.no_wait and not args.ignore_scans_in_progress and not args.delete
-    if use_veracode or check_scanning:
+    only_unscanned = args.only_unscanned and not args.delete
+    check_scanning = (
+        (args.no_wait or only_unscanned) and not args.ignore_scans_in_progress and not args.delete
+    )
+    if use_veracode or check_scanning or only_unscanned:
         region, region_warning = resolve_veracode_region(
             args.veracode_region, os.environ.get("VERACODE_API_KEY_ID"),
         )
@@ -3362,16 +3491,19 @@ def main() -> None:
             client = _veracode_client(region)
             inventory = fetch_veracode_inventory(region, require_profiles=use_veracode, client=client)
         except VeracodeError as exc:
-            hint = " (or pass --ignore-scans-in-progress)" if check_scanning and not use_veracode else ""
+            hint = " (or pass --ignore-scans-in-progress)" if check_scanning and not (use_veracode or only_unscanned) else ""
             sys.exit(f"Error: Veracode profile fetch failed: {exc}{hint}")
         if use_veracode:
             veracode_profiles = inventory.profiles
+        if only_unscanned:
+            scanned = inventory.scanned
         if check_scanning:
             scanning = ScanGuard(client, inventory.scanning)
             if not inventory.profiles:
                 print(
-                    "Warning: Veracode returned 0 application profiles, so no running scan can be "
-                    "detected up front. Check the API user's team scope and --veracode-region.",
+                    "Warning: Veracode returned 0 application profiles, so every repo counts as "
+                    "unscanned and no running scan can be detected up front. Check the API user's "
+                    "team scope and --veracode-region.",
                     file=sys.stderr,
                 )
 
@@ -3390,7 +3522,10 @@ def main() -> None:
         print("DRY RUN: no issues will be created, closed, or enabled")
         print("================================================================\n")
 
-    print(f"Using {args.workers} parallel worker(s) per org, {min(args.parallel_orgs, total_orgs)} org(s) at a time.")
+    parallel_orgs = args.parallel_orgs or total_orgs
+    print(f"Using {args.workers} parallel worker(s) per org, {min(parallel_orgs, total_orgs)} org(s) at a time.")
+    if total_orgs > 1 and not args.delete:
+        print(f"Issue creation rotates between orgs, up to {args.org_turn} in a row per org.")
     print(
         f"Rate-limit throttle: <= {GH_POINTS_PER_MIN} points/min, "
         f"<= {GH_CONTENT_PER_MIN} content writes/min, "
@@ -3523,7 +3658,7 @@ def main() -> None:
         return with_missing(run_create_mode(
             org, repos, csv_writer, csv_file, csv_lock, octx,
             args.stale_days, veracode_profiles, args.workers,
-            gate, inflight, args.dry_run, args.rescan_existing, scanning,
+            gate, inflight, args.dry_run, args.rescan_existing, scanning, scanned,
         ))
 
     interrupted = False
@@ -3534,7 +3669,7 @@ def main() -> None:
                 csv_writer.writeheader()
                 csv_file.flush()
             results: list[OrgStats | None] = [None] * total_orgs
-            _run_orgs(orgs, args.parallel_orgs, csv_writer, csv_file, csv_lock, run_org, results)
+            _run_orgs(orgs, parallel_orgs, csv_writer, csv_file, csv_lock, run_org, results)
             all_stats.extend(stats for stats in results if stats is not None)
             if STOP.is_set():
                 interrupted = True
@@ -3550,7 +3685,7 @@ def main() -> None:
     if all_stats:
         print_multi_org_summary(
             all_stats, args.delete, args.stale_days, use_veracode, output_file, args.dry_run,
-            scanning is not None,
+            scanning is not None, scanned is not None,
         )
     else:
         print(f"\nCSV Output: {output_file}")

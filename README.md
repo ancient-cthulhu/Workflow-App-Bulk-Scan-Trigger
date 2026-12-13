@@ -10,8 +10,8 @@ For each repository in the target organization, the script:
 
 1. Skips archived repositories
 2. Optionally filters repos by org/repo combination (`--org-repo-file`), name list (`--repo-file`), or wildcard pattern (`--repo-wildcard`)
-3. Optionally skips repos that already have a Veracode application profile on the platform (`--veracode-skip-existing`), or only those whose profile already has a completed scan (`--only-unscanned`)
-4. With `--no-wait` or `--only-unscanned`, skips repos whose Veracode static scan is still running on the platform (a new upload would delete it)
+3. Optionally skips repos that already have a Veracode application profile on the platform (`--veracode-skip-existing`)
+4. With `--no-wait`, skips repos whose Veracode static scan is still running on the platform (a new upload would delete it)
 5. Optionally checks for recent Veracode scans and skips repos scanned within N days (`--stale-days`)
 6. Temporarily enables Issues if disabled and restores the original state on every path, including errors and Ctrl-C. If an enable call errors (timeout, rate limit), the setting is read back and restored if it landed. A failed restore is recorded as a `*_restore_failed` action and counted in the summary. In delete mode, repos with Issues disabled are always toggled (GitHub's issue list returns an empty 200 on them, see [Delete Mode](#delete-mode))
 7. Checks for an existing open trigger issue (direct read of the repo's open issues, not search). If one is open, the repo is skipped, unless `--rescan-existing` is set
@@ -44,8 +44,8 @@ python script.py --org-file orgs.txt --stale-days 30 --veracode-skip-existing
 # 4. Bulk run where the central policy scan step has waitForScanCompletion: false.
 python script.py --org-file orgs.txt --no-wait
 
-# 5. Onboarding: only repos that have never completed a Veracode scan, rotating across orgs.
-python script.py --org-file orgs.txt --only-unscanned --no-wait
+# 5. Onboarding: only repos with no Veracode profile yet, rotating across orgs.
+python script.py --org-file orgs.txt --veracode-skip-existing --no-wait
 ```
 
 ### Other common runs
@@ -190,7 +190,6 @@ The command value must exactly match the Workflow App command name. This mismatc
 | `--workers N` | Parallel worker threads per org (default: `5`, max: `50`). Affects reads and skip paths only. Issue creation is always serial. |
 | `--parallel-orgs N` | Orgs processed at the same time (default: `0` = all). `1` = one org after another. |
 | `--org-turn N` | Issues one org may create in a row before the next org with a repo ready takes its turn (default: `3`) |
-| `--only-unscanned` | Skip repos whose Veracode profile already has a completed scan (`skipped_already_scanned`). Repos with no profile, or a profile that never finished a scan, are triggered. Also skips repos whose static scan is running. Needs Veracode API credentials. |
 | `--create-interval SECONDS` | **Minimum seconds between issue creations, global across all workers and orgs (default: `25`).** |
 | `--batch-size N` | Pause after every N issues successfully created or commented (`0` = off) |
 | `--batch-pause SECONDS` | Seconds to pause between batches so the Veracode queue drains (default: `900`) |
@@ -198,7 +197,7 @@ The command value must exactly match the Workflow App command name. This mismatc
 | `--max-inflight N` | Do not create a new issue while N Actions runs are queued or running in the org's central repo (default: `30`, `0` = off). See [Pacing](#pacing-and-why-it-matters). |
 | `--central-repo NAME` | Repo in each org where the Workflow App runs scans; `--max-queued` / `--max-inflight` count its Actions runs (default: `veracode`) |
 | `--no-wait` | The central policy scan step runs with `waitForScanCompletion: false`. Skips repos whose Veracode static scan is still running. Needs Veracode API credentials. See [No-Wait Policy Scans](#no-wait-policy-scans---no-wait). |
-| `--ignore-scans-in-progress` | With `--no-wait` or `--only-unscanned`: don't check for running scans, trigger every repo |
+| `--ignore-scans-in-progress` | With `--no-wait`: don't check for running scans, trigger every repo |
 | `--hostname HOSTNAME` | GitHub hostname. Omit for github.com. GHES: `github.mycompany.com`. GHEC: `myorg.ghe.com`. |
 | `--output FILE` | CSV output path (default: `vcbaseline-<create\|delete>[-dryrun]-<YYYYmmdd-HHMMSS>.csv`). Refuses to replace an existing file. |
 | `--overwrite` | Allow `--output` to replace an existing file |
@@ -398,13 +397,7 @@ The check runs before any GitHub mutation, so repos with existing profiles are r
 
 **Fail-safe:** if the API is unreachable, errors after retries, or returns zero profiles, the script aborts before making any GitHub changes.
 
-### Only repos never scanned (`--only-unscanned`)
-
-`--only-unscanned` reads the same application list but skips a repo only when its profile already has a completed scan (the profile's `last_completed_scan_date`, or a published scan status), recorded as `skipped_already_scanned`. Repos with no profile, and profiles that were created but never finished a scan (failed upload, cancelled, incomplete), are triggered. Repos whose first scan is still running are skipped (`skipped_scan_in_progress`) and checked again right before the create, as in [No-Wait Policy Scans](#no-wait-policy-scans---no-wait). Zero profiles is allowed here (every repo counts as unscanned) and prints a warning, since a brand-new account has none. Combine it with a multi-org run to onboard every org's unscanned repos in rotation:
-
-```bash
-python script.py --org-file orgs.txt --only-unscanned --no-wait
-```
+With a multi-org run this onboards every org's repos that have no profile yet, rotating between orgs (see [How It Works](#how-it-works)).
 
 > **API cost:** one Veracode call per 500 profiles at startup, then in-memory. Pairs well with high `--workers`.
 
@@ -499,9 +492,8 @@ A new `vcbaseline-<mode>[-dryrun]-<timestamp>.csv` is written to the working dir
 | `dry_run_would_comment` | `--dry-run --rescan-existing` only. Would have commented on the existing issue. |
 | `dry_run_needs_issues_enabled` | `--dry-run` only. Would have enabled Issues first. |
 | `skipped_veracode_profile_exists` | Profile already exists on the Veracode platform |
-| `skipped_scan_in_progress` | `--no-wait` / `--only-unscanned` only. The repo's Veracode static scan is still running; a new upload would delete it. Not final for `--resume`. |
-| `failed_scan_status_check` | `--no-wait` / `--only-unscanned` only. The scan-status lookup right before the create failed, so nothing was created. Not final for `--resume`. |
-| `skipped_already_scanned` | `--only-unscanned` only. The Veracode profile already has a completed scan. |
+| `skipped_scan_in_progress` | `--no-wait` only. The repo's Veracode static scan is still running; a new upload would delete it. Not final for `--resume`. |
+| `failed_scan_status_check` | `--no-wait` only. The scan-status lookup right before the create failed, so nothing was created. Not final for `--resume`. |
 | `skipped_recent_check` | Veracode check found within `--stale-days` |
 | `skipped_existing_issue` | Open trigger issue already exists (default, without `--rescan-existing`) |
 | `skipped_archived` | Repository is archived |

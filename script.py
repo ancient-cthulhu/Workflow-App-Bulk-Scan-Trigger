@@ -24,6 +24,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Any
 
 ISSUE_TITLE = "Veracode Baseline Scans"
 ISSUE_BODY = "Veracode All Scans"
@@ -50,7 +51,12 @@ DEFAULT_BATCH_PAUSE = 900.0
 # content creation, so it is only bound by this and MUTATION_MIN_GAP.
 DEFAULT_CLOSE_PER_MINUTE = 40
 CLOSE_ATTEMPTS = 2
+DEFAULT_MAX_INFLIGHT = 30
+DEFAULT_MAX_QUEUED = 5
+DEFAULT_PARALLEL_ORGS = 0
+DEFAULT_ORG_TURN = 3
 INFLIGHT_POLL_SECONDS = 60
+INFLIGHT_POLLS_PER_MIN = 20
 # --max-inflight: how long Actions-API errors may last before a repo gives up
 # waiting, how long a full queue may block one repo, and how long a reserved
 # slot is counted before its run must be visible in the central repo.
@@ -70,6 +76,12 @@ VERACODE_PAGE_SIZE = 500
 VERACODE_TIMEOUT = 60
 VERACODE_MAX_RETRIES = 3
 VERACODE_RETRY_SLEEP = 5
+STATIC_IDLE_STATUSES = frozenset({
+    "PUBLISHED", "PUBLISHED_TO_VENDOR", "PUBLISHED_TO_ENTERPRISE", "PUBLISHED_TO_ENTERPRISEINT",
+    "RESULTS_READY", "ANALYSIS_ERRORS", "SCAN_CANCELED", "PRE_SCAN_FAILED", "PRE_SCAN_CANCELED",
+    "NTO_PRE_SCAN_CANCELED", "DELETED", "UNPUBLISHED", "PARTIAL_UNPUBLISH",
+    "CREATED", "INCOMPLETE", "MODULE_SELECTION_REQUIRED",
+})
 # 7th character of the 8-character API key id prefix (e.g. "vera01ei-...").
 # Ids without a prefix are commercial.
 _VERACODE_KEY_REGION = {"g": "commercial", "e": "eu", "f": "federal"}
@@ -138,6 +150,13 @@ _DEFAULT_CENTRAL_REPO = "veracode"
 # Actions runs in the central repo: total_count first, then one JSON string per
 # run (display title + name) so a run can be matched to the repo it scans.
 _RUNS_JQ = '.total_count, (.workflow_runs[] | ((.display_title // "") + " " + (.name // "")) | @json)'
+
+
+def _names_repo(title: str, repo: str) -> bool:
+    pattern = r"(?<![\w.-])" + re.escape(repo.lower()) + r"(?![\w.-])"
+    return re.search(pattern, title.lower()) is not None
+
+
 # Check runs: only the completion times of runs named veracode*, nothing else
 # (check output can contain arbitrary text).
 _CHECK_RUNS_JQ = (
@@ -337,6 +356,11 @@ class CreateGate:
     between creations plus an optional batch pause. This is what stops the
     Workflow App from queueing hundreds of scans at once.
 
+    Turns rotate between orgs with a repo ready to trigger: an org gets up to
+    org_turn creates in a row, then the next waiting org goes. An org with no
+    runner capacity has nobody at the gate, so it is passed over until its
+    runs finish.
+
     Only successful creates/comments (record_success) count toward a batch.
     A caller-supplied recheck runs inside the gate, right before the write, so
     a repo that gained an issue while waiting gives its turn back."""
@@ -346,22 +370,67 @@ class CreateGate:
         interval: float,
         batch_size: int = 0,
         batch_pause: float = 0.0,
+        org_turn: int = 1,
     ) -> None:
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
         self._count_lock = threading.Lock()
+        self._busy = False
+        self._waiting: dict[str, int] = {}
+        self._order: list[str] = []
+        self._current: str | None = None
+        self._streak = 0
         self._last = 0.0
         self._count = 0
         self._pause_due = False
         self.interval = interval
         self.batch_size = batch_size
         self.batch_pause = batch_pause
+        self.org_turn = max(1, org_turn)
 
-    def wait(self, log: "RepoLogger", recheck=None) -> bool:
+    def _next_org(self) -> str | None:
+        ready = [o for o in self._order if self._waiting.get(o)]
+        if not ready:
+            return None
+        if self._current in ready and self._streak < self.org_turn:
+            return self._current
+        if self._current not in self._order:
+            return ready[0]
+        start = self._order.index(self._current)
+        for step in range(1, len(self._order) + 1):
+            org = self._order[(start + step) % len(self._order)]
+            if self._waiting.get(org):
+                return org
+        return ready[0]
+
+    def _take_turn(self, org: str) -> None:
+        with self._cond:
+            if org not in self._waiting:
+                self._order.append(org)
+                self._waiting[org] = 0
+            self._waiting[org] += 1
+            try:
+                while self._busy or self._next_org() != org:
+                    check_stop()
+                    self._cond.wait(0.5)
+                check_stop()
+            finally:
+                self._waiting[org] -= 1
+            self._busy = True
+            if org == self._current:
+                self._streak += 1
+            else:
+                self._current, self._streak = org, 1
+
+    def _end_turn(self) -> None:
+        with self._cond:
+            self._busy = False
+            self._cond.notify_all()
+
+    def wait(self, log: "RepoLogger", recheck=None, org: str = "") -> bool:
         """Blocks until this caller may write. Returns False (slot not used) if
         recheck() says the write is no longer wanted."""
-        # Lock is deliberately held across the sleep: creations must be serial.
-        with self._lock:
-            check_stop()
+        self._take_turn(org.lower())
+        try:
             with self._count_lock:
                 pause, self._pause_due = self._pause_due, False
             if pause:
@@ -379,6 +448,8 @@ class CreateGate:
                 return False
             self._last = time.monotonic()
             return True
+        finally:
+            self._end_turn()
 
     def record_success(self, log: "RepoLogger") -> None:
         with self._count_lock:
@@ -409,26 +480,41 @@ class InflightTracker:
         error_timeout: float = INFLIGHT_ERROR_TIMEOUT,
         max_wait: float = INFLIGHT_MAX_WAIT,
         grace: float = INFLIGHT_GRACE_SECONDS,
+        max_queued: int = 0,
     ) -> None:
         self.cap = cap
+        self.max_queued = max_queued
         self.ctx = ctx
         self.poll_seconds = poll_seconds
         self.central_repo = central_repo
         self.error_timeout = error_timeout
         self.max_wait = max_wait
         self.grace = grace
-        self._wait_lock = threading.Lock()  # one waiter at a time
+        self._locks_guard = threading.Lock()
+        self._wait_locks: dict[str, threading.Lock] = {}
+        self._gave_up: dict[str, str] = {}
+        self._sleepers = 0
+        self._uncapped: set[str] = set()
         self._lock = threading.Lock()  # guards _reserved
         # repo -> (org, confirmed_at); confirmed_at None while the write is pending
         self._reserved: dict[str, tuple[str, float | None]] = {}
 
-    def _active_runs(self, org: str) -> tuple[int, list[str]] | None:
-        """(queued + in_progress count, run titles) in the central repo, or
-        None on any API/parse error."""
-        total = 0
+    @property
+    def enabled(self) -> bool:
+        return self.cap > 0 or self.max_queued > 0
+
+    def _wait_lock(self, org: str) -> threading.Lock:
+        with self._locks_guard:
+            return self._wait_locks.setdefault(org.lower(), threading.Lock())
+
+    def _active_runs(self, org: str) -> tuple[int, int, list[str]] | str | None:
+        """(queued, in_progress, run titles) in the central repo, an error
+        string when the repo is missing or unreadable, or None on any other
+        API/parse error."""
+        counts: dict[str, int] = {}
         titles: list[str] = []
         for status in ("queued", "in_progress"):
-            ok, out, _ = gh_call(
+            ok, out, err = gh_call(
                 [
                     "gh", "api", f"repos/{org}/{self.central_repo}/actions/runs",
                     "-X", "GET",
@@ -440,64 +526,107 @@ class InflightTracker:
                 cost=COST_READ,
             )
             if not ok:
+                if ("HTTP 404" in err or "HTTP 403" in err) and not _is_rate_limited(err):
+                    return err.strip()[:200]
                 return None
             lines = out.splitlines()
             try:
-                total += int(lines[0])
+                counts[status] = int(lines[0])
                 titles.extend(str(json.loads(line)).lower() for line in lines[1:] if line.strip())
             except (IndexError, ValueError):
                 return None
-        return total, titles
+        return counts["queued"], counts["in_progress"], titles
 
-    def _count(self, org: str, runs: tuple[int, list[str]]) -> int:
-        total, titles = runs
+    def _count(self, org: str, runs: tuple[int, int, list[str]]) -> tuple[int, int]:
+        """(in flight, waiting for a runner). Reserved slots whose run is not
+        visible yet count as both."""
+        queued, running, titles = runs
         now = time.monotonic()
         with self._lock:
             for repo, (r_org, confirmed) in list(self._reserved.items()):
                 if r_org.lower() != org.lower() or confirmed is None:
                     continue
-                if now - confirmed >= self.grace or any(repo.lower() in t for t in titles):
-                    # Its run is visible (or should be by now): stop double counting.
+                if now - confirmed >= self.grace or any(_names_repo(t, repo) for t in titles):
                     del self._reserved[repo]
             pending = sum(1 for r_org, _ in self._reserved.values() if r_org.lower() == org.lower())
-        return total + pending
+        return queued + running + pending, queued + pending
+
+    def _has_room(self, in_flight: int, waiting: int) -> bool:
+        if self.cap > 0 and in_flight >= self.cap:
+            return False
+        return not (self.max_queued > 0 and waiting >= self.max_queued)
 
     def reserve(self, org: str, repo: str, log: "RepoLogger") -> bool:
-        """Take a slot for repo. False if the wait timed out (nothing reserved)."""
-        if self.cap <= 0:
+        """Take a slot for repo. False if the wait timed out (nothing reserved).
+        Once one repo times out, or the central repo is missing or unreadable,
+        the org's remaining repos fail at once instead of each waiting again."""
+        if not self.enabled:
             return True
         where = f"{org}/{self.central_repo}"
-        with self._wait_lock:
+        with self._wait_lock(org):
+            if org.lower() in self._uncapped:
+                return True
+            reason = self._gave_up.get(org.lower())
+            if reason:
+                log.warn(f"{reason} Not waiting again for this org.")
+                return False
             start = time.monotonic()
             first_error: float | None = None
             while True:
                 check_stop()
                 runs = self._active_runs(org)
                 now = time.monotonic()
+                if isinstance(runs, str):
+                    self._uncapped.add(org.lower())
+                    log.warn(
+                        f"Cannot read Actions runs in {where} ({runs}). Runner pacing is off for "
+                        "this org; check --central-repo and the token's Actions read access."
+                    )
+                    return True
                 if runs is None:
                     first_error = now if first_error is None else first_error
                     if now - first_error >= self.error_timeout:
-                        log.warn(
-                            f"Could not read Actions runs in {where} for "
-                            f"{self.error_timeout:.0f}s. Giving up on this repo."
+                        return self._give_up(
+                            org, log, f"Could not read Actions runs in {where} for {self.error_timeout:.0f}s.",
                         )
-                        return False
                     log.warn(f"Could not read Actions runs in {where}. Treating as busy.")
                 else:
                     first_error = None
-                    in_flight = self._count(org, runs)
-                    if in_flight < self.cap:
+                    in_flight, waiting = self._count(org, runs)
+                    if self._has_room(in_flight, waiting):
                         with self._lock:
                             self._reserved[repo] = (org, None)
                         return True
-                    log.log(
-                        f"{in_flight} scan(s) in flight in {where} (cap {self.cap}). "
-                        f"Waiting {self.poll_seconds:.0f}s."
-                    )
+                    limits = []
+                    if self.cap > 0:
+                        limits.append(f"{in_flight} in flight (cap {self.cap})")
+                    if self.max_queued > 0:
+                        limits.append(f"{waiting} waiting for a runner (cap {self.max_queued})")
+                    log.log(f"{where}: {', '.join(limits)}. Waiting {self._poll_delay():.0f}s.")
                 if now - start >= self.max_wait:
-                    log.warn(f"Waited {self.max_wait:.0f}s for an in-flight slot. Giving up on this repo.")
-                    return False
-                _sleep(self.poll_seconds)
+                    return self._give_up(
+                        org, log, f"Waited {self.max_wait:.0f}s in {where} for runner capacity.",
+                    )
+                with self._locks_guard:
+                    self._sleepers += 1
+                try:
+                    _sleep(self._poll_delay())
+                finally:
+                    with self._locks_guard:
+                        self._sleepers -= 1
+
+    def _poll_delay(self) -> float:
+        """Every waiting org polls; spread them so the total stays near
+        INFLIGHT_POLLS_PER_MIN org polls per poll interval however many orgs
+        are full."""
+        with self._locks_guard:
+            waiting = self._sleepers
+        return self.poll_seconds * max(1.0, waiting / INFLIGHT_POLLS_PER_MIN)
+
+    def _give_up(self, org: str, log: "RepoLogger", reason: str) -> bool:
+        self._gave_up[org.lower()] = reason
+        log.warn(f"{reason} Giving up on this repo and the org's remaining repos.")
+        return False
 
     def confirm(self, repo: str) -> None:
         """The write landed: keep the slot until its run shows up."""
@@ -539,6 +668,8 @@ class OrgStats:
     skipped_existing: int = 0
     skipped_recent: int = 0
     skipped_veracode_profile: int = 0
+    skipped_scanning: int = 0
+    skipped_scanned: int = 0
     created: int = 0
     commented: int = 0
     skipped_no_issues: int = 0
@@ -779,7 +910,20 @@ def maybe_pause_for_rate_limit(ctx: GhContext) -> None:
             _sleep(sleep_for)
 
 
+GH_MAX_CONCURRENT = 40
+_GH_SLOTS = threading.BoundedSemaphore(GH_MAX_CONCURRENT)
+
+
 def _run_subprocess(
+    args: list[str],
+    env: dict[str, str],
+    timeout: int = SUBPROCESS_TIMEOUT,
+) -> tuple[bool, str, str]:
+    with _GH_SLOTS:
+        return _run_subprocess_unbounded(args, env, timeout)
+
+
+def _run_subprocess_unbounded(
     args: list[str],
     env: dict[str, str],
     timeout: int = SUBPROCESS_TIMEOUT,
@@ -958,6 +1102,92 @@ def parse_json_safe(stdout: str, context: str = "") -> object | None:
 
 
 def fetch_veracode_profiles(region: str) -> set[str]:
+    return fetch_veracode_inventory(region).profiles
+
+
+@dataclass
+class VeracodeInventory:
+    profiles: set[str]
+    scanning: set[str]
+    scanned: set[str] = field(default_factory=set)
+
+
+def _has_completed_scan(app: dict) -> bool:
+    if app.get("last_completed_scan_date"):
+        return True
+    return any(
+        (scan.get("status") or "").upper().startswith(("PUBLISHED", "RESULTS_READY"))
+        for scan in app.get("scans") or []
+    )
+
+
+def _static_scan_running(app: dict) -> bool:
+    return any(
+        (scan.get("status") or "").upper() not in STATIC_IDLE_STATUSES
+        for scan in app.get("scans") or []
+        if (scan.get("scan_type") or "").upper() == "STATIC"
+    )
+
+
+@dataclass
+class _VeracodeClient:
+    requests: Any
+    auth: Any
+    base_url: str
+    headers: dict = field(default_factory=lambda: {"User-Agent": "vcbaseline-trigger-script"})
+
+    def get(self, path: str, params: dict, what: str) -> dict:
+        requests = self.requests
+        url = f"{self.base_url}/{path}"
+        last_exc: Exception | None = None
+        response = None
+        for attempt in range(1, VERACODE_MAX_RETRIES + 1):
+            try:
+                response = requests.get(
+                    url, auth=self.auth, headers=self.headers, params=params,
+                    timeout=VERACODE_TIMEOUT,
+                )
+                if response.status_code == 429 or response.status_code >= 500:
+                    if attempt == VERACODE_MAX_RETRIES:
+                        break
+                    retry_after = response.headers.get("Retry-After")
+                    try:
+                        sleep_for = int(retry_after) if retry_after else VERACODE_RETRY_SLEEP * attempt
+                    except ValueError:
+                        sleep_for = VERACODE_RETRY_SLEEP * attempt
+                    print(
+                        f"  Veracode HTTP {response.status_code} on {what} "
+                        f"(attempt {attempt}/{VERACODE_MAX_RETRIES}). "
+                        f"Retrying in {sleep_for}s...",
+                        file=sys.stderr,
+                    )
+                    time.sleep(sleep_for)
+                    continue
+                break
+            except requests.RequestException as exc:
+                last_exc = exc
+                print(
+                    f"  Veracode request error on {what} "
+                    f"(attempt {attempt}/{VERACODE_MAX_RETRIES}): {exc}",
+                    file=sys.stderr,
+                )
+                if attempt < VERACODE_MAX_RETRIES:
+                    time.sleep(VERACODE_RETRY_SLEEP * attempt)
+
+        if response is None:
+            raise VeracodeError(f"Veracode request failed after retries: {last_exc}")
+        if not response.ok:
+            raise VeracodeError(
+                f"Veracode API returned HTTP {response.status_code}: "
+                f"{response.text[:200]}"
+            )
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise VeracodeError(f"Failed to parse Veracode response: {exc}") from exc
+
+
+def _veracode_client(region: str) -> _VeracodeClient:
     try:
         import requests
         from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
@@ -978,67 +1208,51 @@ def fetch_veracode_profiles(region: str) -> set[str]:
             "No Veracode credentials found. Set VERACODE_API_KEY_ID/"
             "VERACODE_API_KEY_SECRET env vars or create ~/.veracode/credentials"
         )
+    return _VeracodeClient(requests, RequestsAuthPluginVeracodeHMAC(), base_url)
 
-    auth = RequestsAuthPluginVeracodeHMAC()
-    headers = {"User-Agent": "vcbaseline-trigger-script"}
+
+class ScanGuard:
+    """--no-wait: repos whose Veracode static scan is still running. The
+    startup list is a cheap first filter; running_now() asks again right
+    before a trigger, because scans start during long runs."""
+
+    def __init__(self, client: _VeracodeClient | None, snapshot: set[str]) -> None:
+        self.client = client
+        self.snapshot = snapshot
+
+    def __contains__(self, profile: str) -> bool:
+        return profile in self.snapshot
+
+    def running_now(self, profile: str) -> bool | None:
+        """True/False, or None if the lookup failed."""
+        if self.client is None:
+            return profile in self.snapshot
+        try:
+            data = self.client.get("applications", {"name": profile, "size": 50}, f"lookup of {profile}")
+        except VeracodeError:
+            return None
+        apps = (data.get("_embedded") or {}).get("applications") or []
+        return any(
+            ((app.get("profile") or {}).get("name") or "").strip().lower() == profile and _static_scan_running(app)
+            for app in apps
+        )
+
+
+def fetch_veracode_inventory(
+    region: str, require_profiles: bool = True, client: _VeracodeClient | None = None,
+) -> VeracodeInventory:
+    client = client or _veracode_client(region)
+    base_url = client.base_url
     profile_names: set[str] = set()
+    scanning: set[str] = set()
+    scanned: set[str] = set()
     page = 0
     total_pages: int | None = None
 
     print(f"Fetching Veracode application profiles from {base_url}...")
 
     while True:
-        url = f"{base_url}/applications"
-        params = {"page": page, "size": VERACODE_PAGE_SIZE}
-
-        last_exc: Exception | None = None
-        response = None
-        for attempt in range(1, VERACODE_MAX_RETRIES + 1):
-            try:
-                response = requests.get(
-                    url, auth=auth, headers=headers, params=params,
-                    timeout=VERACODE_TIMEOUT,
-                )
-                if response.status_code == 429 or response.status_code >= 500:
-                    if attempt == VERACODE_MAX_RETRIES:
-                        break  # no point sleeping before giving up
-                    retry_after = response.headers.get("Retry-After")
-                    try:
-                        sleep_for = int(retry_after) if retry_after else VERACODE_RETRY_SLEEP * attempt
-                    except ValueError:
-                        sleep_for = VERACODE_RETRY_SLEEP * attempt
-                    print(
-                        f"  Veracode HTTP {response.status_code} on page {page} "
-                        f"(attempt {attempt}/{VERACODE_MAX_RETRIES}). "
-                        f"Retrying in {sleep_for}s...",
-                        file=sys.stderr,
-                    )
-                    time.sleep(sleep_for)
-                    continue
-                break
-            except requests.RequestException as exc:
-                last_exc = exc
-                print(
-                    f"  Veracode request error on page {page} "
-                    f"(attempt {attempt}/{VERACODE_MAX_RETRIES}): {exc}",
-                    file=sys.stderr,
-                )
-                if attempt < VERACODE_MAX_RETRIES:
-                    time.sleep(VERACODE_RETRY_SLEEP * attempt)
-
-        if response is None:
-            raise VeracodeError(f"Veracode request failed after retries: {last_exc}")
-
-        if not response.ok:
-            raise VeracodeError(
-                f"Veracode API returned HTTP {response.status_code}: "
-                f"{response.text[:200]}"
-            )
-
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise VeracodeError(f"Failed to parse Veracode response: {exc}") from exc
+        data = client.get("applications", {"page": page, "size": VERACODE_PAGE_SIZE}, f"page {page}")
 
         embedded = data.get("_embedded") or {}
         apps = embedded.get("applications") or []
@@ -1046,7 +1260,12 @@ def fetch_veracode_profiles(region: str) -> set[str]:
             profile = app.get("profile") or {}
             name = profile.get("name")
             if name:
-                profile_names.add(name.strip().lower())
+                key = name.strip().lower()
+                profile_names.add(key)
+                if _static_scan_running(app):
+                    scanning.add(key)
+                if _has_completed_scan(app):
+                    scanned.add(key)
 
         page_meta = data.get("page") or {}
         if total_pages is None:
@@ -1058,14 +1277,17 @@ def fetch_veracode_profiles(region: str) -> set[str]:
         if not apps or (total_pages is not None and page >= total_pages):
             break
 
-    if not profile_names:
+    if not profile_names and require_profiles:
         raise VeracodeError(
             "Veracode returned 0 application profiles. Refusing to continue: the "
             "skip check would match nothing and every repo would be triggered."
         )
 
-    print(f"  Loaded {len(profile_names)} unique Veracode profile name(s).")
-    return profile_names
+    print(
+        f"  Loaded {len(profile_names)} unique Veracode profile name(s): {len(scanned)} with a "
+        f"completed scan, {len(scanning)} with a static scan running."
+    )
+    return VeracodeInventory(profile_names, scanning, scanned)
 
 
 def build_veracode_profile_name(repo_full_name: str) -> str:
@@ -1177,6 +1399,7 @@ def resolve_targets(
 
     missing: list[tuple[str, str]] = []
     for n in exact:
+        check_stop()
         full = f"{org}/{n}"
         if n.lower() in have or full.lower() in skip:
             continue
@@ -1796,6 +2019,8 @@ def _process_create_repo(
     inflight: InflightTracker,
     dry_run: bool,
     rescan_existing: bool = False,
+    scanning: ScanGuard | set[str] | None = None,
+    scanned: set[str] | None = None,
 ) -> RepoResult:
     name = repo["nameWithOwner"]
     issues_enabled = repo["hasIssuesEnabled"]
@@ -1834,6 +2059,20 @@ def _process_create_repo(
                 _row_create(org, repo, "skipped_veracode_profile_exists", vc_exists_str),
                 log.lines, deltas,
             )
+
+    if scanned is not None and build_veracode_profile_name(name) in scanned:
+        log.log("Veracode profile already has a completed scan (--only-unscanned). Skipping.")
+        deltas["skipped_scanned"] = 1
+        return RepoResult(
+            name, _row_create(org, repo, "skipped_already_scanned", "true"), log.lines, deltas,
+        )
+
+    if scanning is not None and build_veracode_profile_name(name) in scanning:
+        log.log("Veracode static scan still running on the platform. Skipping (a new upload would delete it).")
+        deltas["skipped_scanning"] = 1
+        return RepoResult(
+            name, _row_create(org, repo, "skipped_scan_in_progress", vc_exists_str), log.lines, deltas,
+        )
 
     if check_stale:
         log.log(f"Checking for Veracode checks in the last {stale_days} days...")
@@ -1953,11 +2192,25 @@ def _process_create_repo(
                 return action
             inside: dict[str, str | None] = {}
 
+            def scan_recheck() -> str | None:
+                if not isinstance(scanning, ScanGuard):
+                    return None
+                running = scanning.running_now(build_veracode_profile_name(name))
+                if running is None:
+                    log.warn("Could not re-check the Veracode scan status. Skipping so a running scan is not deleted.")
+                    deltas["query_failed"] = 1
+                    return "failed_scan_status_check"
+                if running:
+                    log.log("Veracode static scan started while waiting. Skipping (a new upload would delete it).")
+                    deltas["skipped_scanning"] = 1
+                    return "skipped_scan_in_progress"
+                return None
+
             def gate_check() -> bool:
-                inside["action"] = recheck()  # once more, right before writing
+                inside["action"] = recheck() or scan_recheck()  # once more, right before writing
                 return inside["action"] is None
 
-            if not gate.wait(log, recheck=gate_check):
+            if not gate.wait(log, recheck=gate_check, org=org):
                 action = inside["action"] or "failed_query_issues"
                 return action
             check_stop()
@@ -2029,6 +2282,9 @@ def _write_row(csv_writer: csv.DictWriter, csv_file, csv_lock: threading.Lock, r
     loses nothing."""
     safe = {key: _csv_safe(value) for key, value in row.items()}
     with csv_lock:
+        if csv_file.closed:
+            print(f"Not in CSV (aborted): {row.get('repo') or row.get('org')} {row.get('action')}", file=sys.stderr)
+            return
         csv_writer.writerow(safe)
         csv_file.flush()
 
@@ -2038,7 +2294,7 @@ def _write_row(csv_writer: csv.DictWriter, csv_file, csv_lock: threading.Lock, r
 TERMINAL_ACTIONS = frozenset({
     "deleted", "no_issues_found", "skipped_archived", "skipped_veracode_profile_exists",
     "created", "created_unverified", "commented_existing", "skipped_existing_issue",
-    "skipped_recent_check",
+    "skipped_recent_check", "skipped_already_scanned",
 })
 _RESTORE_FAILED_SUFFIX = "_restore_failed"
 
@@ -2077,6 +2333,9 @@ def load_resume(path: str, fieldnames: list[str]) -> set[str]:
         }
 
 
+_NOT_STARTED = object()
+
+
 def _drive_workers(
     org: str,
     repos: list[dict],
@@ -2099,10 +2358,10 @@ def _drive_workers(
 
     def consume(future, repo_name: str) -> None:
         nonlocal completed
-        completed += 1
         try:
             result: RepoResult = future.result()
         except Exception as exc:  # noqa: BLE001
+            completed += 1
             print(
                 f"\n[{completed}/{total}] {repo_name}\n"
                 f"  WORKER CRASHED: {exc}",
@@ -2115,6 +2374,9 @@ def _drive_workers(
                 {"org": org, "repo": repo_name, "action": "worker_crashed"},
             )
             return
+        if result is _NOT_STARTED:
+            return
+        completed += 1
 
         block = [f"\n[{completed}/{total}] {result.repo_name}"]
         block.extend(f"  {line}" for line in result.logs)
@@ -2125,12 +2387,28 @@ def _drive_workers(
 
     executor = ThreadPoolExecutor(max_workers=workers)
     hard_abort = False
+
+    def cancel_not_started() -> set:
+        for future in future_to_repo:
+            future.cancel()
+        return {f for f in future_to_repo if not f.cancelled() and f not in consumed}
+
+    def run_one(repo: dict):
+        if STOP.is_set():
+            return _NOT_STARTED
+        return worker_fn(repo)
+
     try:
-        future_to_repo = {executor.submit(worker_fn, repo): repo for repo in repos}
+        future_to_repo = {executor.submit(run_one, repo): repo for repo in repos}
         pending = set(future_to_repo)
         consumed: set = set()
+        cancelled = False
         while pending:
             try:
+                if STOP.is_set() and not cancelled:
+                    cancelled = True
+                    pending = cancel_not_started()
+                    continue
                 # Short timeout keeps Ctrl-C responsive on Windows.
                 done, pending = wait_futures(pending, timeout=0.5, return_when=FIRST_COMPLETED)
                 for future in done:
@@ -2146,11 +2424,8 @@ def _drive_workers(
                     "restoring Issues settings. Press Ctrl-C again to abort now.",
                     file=sys.stderr,
                 )
-                for future in future_to_repo:
-                    future.cancel()
-                pending = {
-                    f for f in future_to_repo if not f.cancelled() and f not in consumed
-                }
+                cancelled = True
+                pending = cancel_not_started()
     except KeyboardInterrupt:
         hard_abort = True
         raise
@@ -2179,27 +2454,32 @@ def run_delete_mode(
 
     stats = _drive_workers(org, repos, csv_writer, csv_file, csv_lock, workers, worker)
 
-    print(f"\nFinished closing issues for org: {org}\n")
-    print(f"Delete Stats for Organization: {org}")
-    print("----------------------------------------------------------------")
-    print(f"Total Repositories:            {stats.total_repos}")
-    print(f"Archived Repositories:         {stats.archived}")
+    out = [
+        f"\nFinished closing issues for org: {org}\n",
+        f"Delete Stats for Organization: {org}",
+        "----------------------------------------------------------------",
+        f"Total Repositories:            {stats.total_repos}",
+        f"Archived Repositories:         {stats.archived}",
+    ]
     if check_veracode:
-        print(f"Skipped VC Profile Hits:       {stats.skipped_veracode_profile}")
-    print(f"Repositories with No Issues:   {stats.skipped_no_issues}")
+        out.append(f"Skipped VC Profile Hits:       {stats.skipped_veracode_profile}")
+    out.append(f"Repositories with No Issues:   {stats.skipped_no_issues}")
     if dry_run:
-        print(f"Would Close (issues):          {stats.would_close}")
-        print(f"Would Enable Issues (repos):   {stats.needs_enable}")
+        out.append(f"Would Close (issues):          {stats.would_close}")
+        out.append(f"Would Enable Issues (repos):   {stats.needs_enable}")
     else:
-        print(f"Issues Closed:                 {stats.deleted}")
-    print(f"Failed Closes:                 {stats.close_failed}")
-    print(f"Failed Enables:                {stats.enable_failed}")
-    print(f"Failed Queries:                {stats.query_failed}")
-    print(f"Failed Restores:               {stats.restore_failed}")
-    print(f"Crashed:                       {stats.crashed}")
+        out.append(f"Issues Closed:                 {stats.deleted}")
+    out += [
+        f"Failed Closes:                 {stats.close_failed}",
+        f"Failed Enables:                {stats.enable_failed}",
+        f"Failed Queries:                {stats.query_failed}",
+        f"Failed Restores:               {stats.restore_failed}",
+        f"Crashed:                       {stats.crashed}",
+    ]
     if stats.aborted:
-        print(f"Aborted (Ctrl-C):              {stats.aborted}")
-    print("----------------------------------------------------------------")
+        out.append(f"Aborted (Ctrl-C):              {stats.aborted}")
+    out.append("----------------------------------------------------------------")
+    print("\n".join(out))
 
     return stats
 
@@ -2218,51 +2498,119 @@ def run_create_mode(
     inflight: InflightTracker,
     dry_run: bool,
     rescan_existing: bool = False,
+    scanning: ScanGuard | set[str] | None = None,
+    scanned: set[str] | None = None,
 ) -> OrgStats:
     check_veracode = veracode_profiles is not None
 
     def worker(repo: dict) -> RepoResult:
         return _process_create_repo(
             org, repo, ctx, stale_days, veracode_profiles, gate, inflight, dry_run,
-            rescan_existing,
+            rescan_existing, scanning, scanned,
         )
 
     stats = _drive_workers(org, repos, csv_writer, csv_file, csv_lock, workers, worker)
 
-    print(f"\nFinished processing all repositories for org: {org}\n")
-    print(f"Repository Stats for Organization: {org}")
-    print("----------------------------------------------------------------")
-    print(f"Total Repositories:       {stats.total_repos}")
-    print(f"Archived Repositories:    {stats.archived}")
-    print(f"IaC Repositories:         {stats.iac} (Primary language: HCL/Bicep)")
-    print(f"Issues Permission Skips:  {stats.skipped_perm}")
-    print(f"Skipped Existing Issues:  {stats.skipped_existing}")
+    out = [
+        f"\nFinished processing all repositories for org: {org}\n",
+        f"Repository Stats for Organization: {org}",
+        "----------------------------------------------------------------",
+        f"Total Repositories:       {stats.total_repos}",
+        f"Archived Repositories:    {stats.archived}",
+        f"IaC Repositories:         {stats.iac} (Primary language: HCL/Bicep)",
+        f"Issues Permission Skips:  {stats.skipped_perm}",
+        f"Skipped Existing Issues:  {stats.skipped_existing}",
+    ]
     if check_veracode:
-        print(f"Skipped VC Profile Hits:  {stats.skipped_veracode_profile}")
+        out.append(f"Skipped VC Profile Hits:  {stats.skipped_veracode_profile}")
+    if scanned is not None:
+        out.append(f"Skipped Already Scanned:  {stats.skipped_scanned}")
+    if scanning is not None:
+        out.append(f"Skipped Scans Running:    {stats.skipped_scanning}")
     if stale_days:
-        print(f"Skipped Recent Checks:    {stats.skipped_recent} (scanned within {stale_days} days)")
-    print(f"Created Issues:           {stats.created}")
-    print(f"Commented Existing:       {stats.commented}")
-    print(f"Failed Creates/Comments:  {stats.failed}")
-    print(f"Failed Queries:           {stats.query_failed}")
+        out.append(f"Skipped Recent Checks:    {stats.skipped_recent} (scanned within {stale_days} days)")
+    out += [
+        f"Created Issues:           {stats.created}",
+        f"Commented Existing:       {stats.commented}",
+        f"Failed Creates/Comments:  {stats.failed}",
+        f"Failed Queries:           {stats.query_failed}",
+    ]
     if stale_days:
-        print(f"Failed Stale Checks:      {stats.stale_check_failed}")
-    print(f"Failed Restores:          {stats.restore_failed}")
-    print(f"Crashed:                  {stats.crashed}")
+        out.append(f"Failed Stale Checks:      {stats.stale_check_failed}")
+    out += [
+        f"Failed Restores:          {stats.restore_failed}",
+        f"Crashed:                  {stats.crashed}",
+    ]
     if dry_run:
-        print(f"Would Enable Issues:      {stats.needs_enable}")
+        out.append(f"Would Enable Issues:      {stats.needs_enable}")
     if stats.aborted:
-        print(f"Aborted (Ctrl-C):         {stats.aborted}")
-    print("----------------------------------------------------------------")
+        out.append(f"Aborted (Ctrl-C):         {stats.aborted}")
+    out.append("----------------------------------------------------------------")
+    print("\n".join(out))
 
     return stats
 
 
 def print_org_header(org: str, org_index: int, total_orgs: int) -> None:
     if total_orgs > 1:
-        print(f"\n{'#' * 64}")
-        print(f"# Organization {org_index}/{total_orgs}: {org}")
-        print(f"{'#' * 64}")
+        print(f"\n{'#' * 64}\n# Organization {org_index}/{total_orgs}: {org}\n{'#' * 64}")
+
+
+def _run_orgs(
+    orgs: list[str],
+    parallel: int,
+    csv_writer: csv.DictWriter,
+    csv_file,
+    csv_lock: threading.Lock,
+    run_org,
+    results: list,
+) -> None:
+    """Run run_org for every org, up to `parallel` at a time, filling
+    results[i] (None = not started). The main thread only waits, so the
+    first Ctrl-C sets STOP (orgs not started are skipped, running ones drain)
+    and a second one aborts."""
+    total = len(orgs)
+
+    def task(index: int, org: str) -> None:
+        if STOP.is_set():
+            return
+        if parallel > 1 and total > 1:
+            print(f"\n# Starting org {index + 1}/{total}: {org}")
+        else:
+            print_org_header(org, index + 1, total)
+        try:
+            results[index] = run_org(org, csv_writer, csv_file)
+        except Aborted:
+            return
+        except Exception as exc:  # noqa: BLE001 - one org must not kill the run
+            print(f"  Error: org '{org}' crashed: {exc!r}. Continuing.", file=sys.stderr)
+            _write_row(csv_writer, csv_file, csv_lock, _org_row(org, "org_crashed"))
+            results[index] = OrgStats(org=org, org_failed=1)
+
+    executor = ThreadPoolExecutor(max_workers=max(1, min(parallel, total)))
+    hard_abort = False
+    try:
+        pending = {executor.submit(task, i, org) for i, org in enumerate(orgs)}
+        while pending:
+            try:
+                done, pending = wait_futures(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                for future in done:
+                    if not future.cancelled():
+                        future.result()
+            except KeyboardInterrupt:
+                if STOP.is_set():
+                    raise
+                STOP.set()
+                print(
+                    "\nInterrupted. Stopping workers before their next write and "
+                    "restoring Issues settings. Press Ctrl-C again to abort now.",
+                    file=sys.stderr,
+                )
+    except KeyboardInterrupt:
+        hard_abort = True
+        raise
+    finally:
+        executor.shutdown(wait=not hard_abort, cancel_futures=True)
 
 
 def print_multi_org_summary(
@@ -2272,6 +2620,8 @@ def print_multi_org_summary(
     check_veracode: bool,
     output_file: str,
     dry_run: bool = False,
+    check_scanning: bool = False,
+    only_unscanned: bool = False,
 ) -> None:
     print(f"\n{'=' * 64}")
     print("RUN SUMMARY")
@@ -2312,6 +2662,10 @@ def print_multi_org_summary(
             cols.append(("NeedEnable", ">10", lambda s: s.needs_enable))
         if check_veracode:
             cols.append(("VCProf", ">7", lambda s: s.skipped_veracode_profile))
+        if only_unscanned:
+            cols.append(("Scanned", ">7", lambda s: s.skipped_scanned))
+        if check_scanning:
+            cols.append(("Scanning", ">8", lambda s: s.skipped_scanning))
         if stale_days:
             cols.append(("Recent", ">7", lambda s: s.skipped_recent))
             cols.append(("StaleFail", ">9", lambda s: s.stale_check_failed))
@@ -2463,13 +2817,69 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-inflight",
         type=int,
-        default=0,
+        default=DEFAULT_MAX_INFLIGHT,
         metavar="N",
         help=(
-            "Do not create a new issue while N scans are queued or running in "
-            "the org's central repo (see --central-repo; 0 = off). Stops Actions "
-            "jobs aging out past the 6h job / GITHUB_TOKEN lifetime."
+            "Do not create a new issue while N Actions runs are queued or running in "
+            f"the org's central repo (see --central-repo; default: {DEFAULT_MAX_INFLIGHT}, "
+            "0 = off). A ceiling; --max-queued does the runner-aware pacing."
         ),
+    )
+    parser.add_argument(
+        "--max-queued",
+        type=int,
+        default=DEFAULT_MAX_QUEUED,
+        metavar="N",
+        help=(
+            "Do not create a new issue while N runs in the org's central repo are "
+            "waiting for a runner, so triggers follow runner capacity "
+            f"(approximate: counts run-level status; default: {DEFAULT_MAX_QUEUED}, 0 = off)."
+        ),
+    )
+    parser.add_argument(
+        "--parallel-orgs",
+        type=int,
+        default=DEFAULT_PARALLEL_ORGS,
+        metavar="N",
+        help=(
+            "Orgs processed at the same time (default: 0 = all). Issue creation "
+            "rotates between them (see --org-turn), so while one org waits for "
+            "its runners the others keep triggering. --workers applies per org."
+        ),
+    )
+    parser.add_argument(
+        "--org-turn",
+        type=int,
+        default=DEFAULT_ORG_TURN,
+        metavar="N",
+        help=(
+            "Issues one org may create in a row before the next org with a repo "
+            f"ready takes its turn (default: {DEFAULT_ORG_TURN})."
+        ),
+    )
+    parser.add_argument(
+        "--only-unscanned",
+        action="store_true",
+        help=(
+            "Skip repos whose Veracode profile already has a completed scan "
+            "(skipped_already_scanned). Repos without a profile, or whose profile "
+            "never finished a scan, are triggered. Also skips repos whose static "
+            "scan is running. Needs Veracode API credentials."
+        ),
+    )
+    parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help=(
+            "The central policy scan step runs with waitForScanCompletion: false. "
+            "Skips repos whose Veracode static scan is still running (a new upload "
+            "would delete it); needs Veracode API credentials."
+        ),
+    )
+    parser.add_argument(
+        "--ignore-scans-in-progress",
+        action="store_true",
+        help="With --no-wait: trigger repos even if their static scan is still running.",
     )
     parser.add_argument(
         "--central-repo",
@@ -2577,7 +2987,12 @@ def _warn_mode_flags(args: argparse.Namespace) -> None:
                 ("--create-interval", args.create_interval != DEFAULT_CREATE_INTERVAL),
                 ("--batch-size", args.batch_size != 0),
                 ("--batch-pause", args.batch_pause != DEFAULT_BATCH_PAUSE),
-                ("--max-inflight", args.max_inflight != 0),
+                ("--max-inflight", args.max_inflight != DEFAULT_MAX_INFLIGHT),
+                ("--max-queued", args.max_queued != DEFAULT_MAX_QUEUED),
+                ("--no-wait", args.no_wait),
+                ("--only-unscanned", args.only_unscanned),
+                ("--org-turn", args.org_turn != DEFAULT_ORG_TURN),
+                ("--ignore-scans-in-progress", args.ignore_scans_in_progress),
                 ("--central-repo", args.central_repo != _DEFAULT_CENTRAL_REPO),
             ) if on
         ]
@@ -2616,6 +3031,14 @@ def main() -> None:
         sys.exit("Error: --batch-size must be >= 0")
     if args.max_inflight < 0:
         sys.exit("Error: --max-inflight must be >= 0")
+    if args.max_queued < 0:
+        sys.exit("Error: --max-queued must be >= 0")
+    if args.parallel_orgs < 0:
+        sys.exit("Error: --parallel-orgs must be 0 (all) or more")
+    if args.org_turn < 1:
+        sys.exit("Error: --org-turn must be at least 1")
+    if args.ignore_scans_in_progress and not (args.no_wait or args.only_unscanned):
+        sys.exit("Error: --ignore-scans-in-progress only applies with --no-wait or --only-unscanned")
     if args.min_remaining < 0:
         sys.exit("Error: --min-remaining must be >= 0")
     if args.rl_check_every < 1:
@@ -2696,8 +3119,11 @@ def main() -> None:
         interval=args.create_interval,
         batch_size=args.batch_size,
         batch_pause=args.batch_pause,
+        org_turn=args.org_turn,
     )
-    inflight = InflightTracker(cap=args.max_inflight, ctx=ctx, central_repo=args.central_repo)
+    inflight = InflightTracker(
+        cap=args.max_inflight, ctx=ctx, central_repo=args.central_repo, max_queued=args.max_queued,
+    )
     delete_opts = DeleteOptions(
         close_comment=args.close_comment,
         issue_author=args.issue_author,
@@ -2746,8 +3172,14 @@ def main() -> None:
     total_orgs = len(orgs)
 
     veracode_profiles: set[str] | None = None
+    scanning: ScanGuard | None = None
+    scanned: set[str] | None = None
     use_veracode = args.veracode_skip_existing
-    if use_veracode:
+    only_unscanned = args.only_unscanned and not args.delete
+    check_scanning = (
+        (args.no_wait or only_unscanned) and not args.ignore_scans_in_progress and not args.delete
+    )
+    if use_veracode or check_scanning or only_unscanned:
         region, region_warning = resolve_veracode_region(
             args.veracode_region, os.environ.get("VERACODE_API_KEY_ID"),
         )
@@ -2755,9 +3187,24 @@ def main() -> None:
             print(f"Warning: {region_warning}", file=sys.stderr)
         args.veracode_region = region
         try:
-            veracode_profiles = fetch_veracode_profiles(region)
+            client = _veracode_client(region)
+            inventory = fetch_veracode_inventory(region, require_profiles=use_veracode, client=client)
         except VeracodeError as exc:
-            sys.exit(f"Error: Veracode profile fetch failed: {exc}")
+            hint = " (or pass --ignore-scans-in-progress)" if check_scanning and not (use_veracode or only_unscanned) else ""
+            sys.exit(f"Error: Veracode profile fetch failed: {exc}{hint}")
+        if use_veracode:
+            veracode_profiles = inventory.profiles
+        if only_unscanned:
+            scanned = inventory.scanned
+        if check_scanning:
+            scanning = ScanGuard(client, inventory.scanning)
+            if not inventory.profiles:
+                print(
+                    "Warning: Veracode returned 0 application profiles, so every repo counts as "
+                    "unscanned and no running scan can be detected up front. Check the API user's "
+                    "team scope and --veracode-region.",
+                    file=sys.stderr,
+                )
 
     if args.strict_orgs:
         print("\nChecking access to all organizations (--strict-orgs)...")
@@ -2774,7 +3221,10 @@ def main() -> None:
         print("DRY RUN: no issues will be created, closed, or enabled")
         print("================================================================\n")
 
-    print(f"Using {args.workers} parallel worker(s) per org.")
+    parallel_orgs = args.parallel_orgs or total_orgs
+    print(f"Using {args.workers} parallel worker(s) per org, {min(parallel_orgs, total_orgs)} org(s) at a time.")
+    if total_orgs > 1 and not args.delete:
+        print(f"Issue creation rotates between orgs, up to {args.org_turn} in a row per org.")
     print(
         f"Rate-limit throttle: <= {GH_POINTS_PER_MIN} points/min, "
         f"<= {GH_CONTENT_PER_MIN} content writes/min, "
@@ -2782,15 +3232,30 @@ def main() -> None:
         f"<= {GH_SEARCH_PER_MIN} searches/min (shared across all workers)."
     )
     if not args.delete:
+        limits = []
+        per_hour = int(min(3600 / args.create_interval if args.create_interval else 10**9, GH_CONTENT_PER_HOUR))
+        if args.max_inflight:
+            limits.append(f"< {args.max_inflight} runs in flight")
+        if args.max_queued:
+            limits.append(f"< {args.max_queued} runs waiting for a runner")
         print(
             f"Creation pacing: 1 issue every {args.create_interval:.0f}s"
             + (
                 f", pause {args.batch_pause:.0f}s every {args.batch_size}"
                 if args.batch_size else ""
             )
-            + (f", max {args.max_inflight} scans in flight" if args.max_inflight else "")
-            + "."
+            + (f", only while {' and '.join(limits)} in each org's {args.central_repo} repo" if limits else "")
+            + f". Ceiling: about {per_hour} triggers/hour across all orgs."
         )
+        if args.no_wait:
+            print(
+                "No-wait mode: policy scans finish on the Veracode platform after the job ends. "
+                + (
+                    "Repos with a static scan still running are skipped."
+                    if scanning is not None else
+                    "Repos with a static scan still running are NOT checked (--ignore-scans-in-progress)."
+                )
+            )
 
     if args.delete:
         print("================================================================")
@@ -2835,6 +3300,7 @@ def main() -> None:
                 repos, missing, org_action = None, [], "org_inaccessible"
         else:
             repos = fetch_repos(org, args.repo_limit, ctx)
+        check_stop()
         if repos is None:
             # Only now spend a call to tell "no access" from "list failed".
             action = org_action or ("org_list_failed" if check_org_access(org, ctx) else "org_inaccessible")
@@ -2882,7 +3348,7 @@ def main() -> None:
         return with_missing(run_create_mode(
             org, repos, csv_writer, csv_file, csv_lock, ctx,
             args.stale_days, veracode_profiles, args.workers,
-            gate, inflight, args.dry_run, args.rescan_existing,
+            gate, inflight, args.dry_run, args.rescan_existing, scanning, scanned,
         ))
 
     interrupted = False
@@ -2892,31 +3358,24 @@ def main() -> None:
             if open_mode != "a":
                 csv_writer.writeheader()
                 csv_file.flush()
-
-            for org_index, org in enumerate(orgs, start=1):
-                print_org_header(org, org_index, total_orgs)
-                try:
-                    stats = run_org(org, csv_writer, csv_file)
-                except KeyboardInterrupt:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - one org must not kill the run
-                    print(f"  Error: org '{org}' crashed: {exc!r}. Continuing.", file=sys.stderr)
-                    _write_row(csv_writer, csv_file, csv_lock, _org_row(org, "org_crashed"))
-                    stats = OrgStats(org=org, org_failed=1)
-                all_stats.append(stats)
-                if STOP.is_set():
-                    interrupted = True
-                    print(f"\nInterrupted. Remaining {total_orgs - org_index} org(s) not started.", file=sys.stderr)
-                    break
+            results: list[OrgStats | None] = [None] * total_orgs
+            _run_orgs(orgs, parallel_orgs, csv_writer, csv_file, csv_lock, run_org, results)
+            all_stats.extend(stats for stats in results if stats is not None)
+            if STOP.is_set():
+                interrupted = True
+                not_started = sum(1 for stats in results if stats is None)
+                if not_started:
+                    print(f"\nInterrupted. Remaining {not_started} org(s) not started.", file=sys.stderr)
 
     except KeyboardInterrupt:
         STOP.set()
         interrupted = True
-        print("\nInterrupted. The CSV has a row for every repo that was touched.", file=sys.stderr)
+        print("\nInterrupted. Rows that could not be written are listed above as 'Not in CSV'.", file=sys.stderr)
 
     if all_stats:
         print_multi_org_summary(
             all_stats, args.delete, args.stale_days, use_veracode, output_file, args.dry_run,
+            scanning is not None, scanned is not None,
         )
     else:
         print(f"\nCSV Output: {output_file}")

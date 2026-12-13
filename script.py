@@ -55,7 +55,7 @@ DEFAULT_BATCH_PAUSE = 900.0
 # content creation, so it is only bound by this and MUTATION_MIN_GAP.
 DEFAULT_CLOSE_PER_MINUTE = 40
 CLOSE_ATTEMPTS = 2
-DEFAULT_MAX_INFLIGHT = 30
+DEFAULT_MAX_INFLIGHT = 0
 DEFAULT_MAX_QUEUED = 5
 DEFAULT_PARALLEL_ORGS = 0
 DEFAULT_ORG_TURN = 3
@@ -3086,8 +3086,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "Do not create a new issue while N Actions runs are queued or running in "
-            f"the org's central repo (see --central-repo; default: {DEFAULT_MAX_INFLIGHT}, "
-            "0 = off). A ceiling; --max-queued does the runner-aware pacing."
+            "the org's central repo (see --central-repo; default: off). Optional ceiling; "
+            "--max-queued already paces by runner capacity."
         ),
     )
     parser.add_argument(
@@ -3108,18 +3108,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "Orgs processed at the same time (default: 0 = all). Issue creation "
-            "rotates between them (see --org-turn), so while one org waits for "
-            "its runners the others keep triggering. --workers applies per org."
-        ),
-    )
-    parser.add_argument(
-        "--org-turn",
-        type=int,
-        default=DEFAULT_ORG_TURN,
-        metavar="N",
-        help=(
-            "Issues one org may create in a row before the next org with a repo "
-            f"ready takes its turn (default: {DEFAULT_ORG_TURN})."
+            "rotates between them, so while one org waits for its runners the "
+            "others keep triggering. --workers applies per org."
         ),
     )
     parser.add_argument(
@@ -3130,11 +3120,6 @@ def build_parser() -> argparse.ArgumentParser:
             "Skips repos whose Veracode static scan is still running (a new upload "
             "would delete it); needs Veracode API credentials."
         ),
-    )
-    parser.add_argument(
-        "--ignore-scans-in-progress",
-        action="store_true",
-        help="With --no-wait: trigger repos even if their static scan is still running.",
     )
     parser.add_argument(
         "--central-repo",
@@ -3245,8 +3230,6 @@ def _warn_mode_flags(args: argparse.Namespace) -> None:
                 ("--max-inflight", args.max_inflight != DEFAULT_MAX_INFLIGHT),
                 ("--max-queued", args.max_queued != DEFAULT_MAX_QUEUED),
                 ("--no-wait", args.no_wait),
-                ("--org-turn", args.org_turn != DEFAULT_ORG_TURN),
-                ("--ignore-scans-in-progress", args.ignore_scans_in_progress),
                 ("--central-repo", args.central_repo != _DEFAULT_CENTRAL_REPO),
             ) if on
         ]
@@ -3289,10 +3272,6 @@ def main() -> None:
         sys.exit("Error: --max-queued must be >= 0")
     if args.parallel_orgs < 0:
         sys.exit("Error: --parallel-orgs must be 0 (all) or more")
-    if args.org_turn < 1:
-        sys.exit("Error: --org-turn must be at least 1")
-    if args.ignore_scans_in_progress and not args.no_wait:
-        sys.exit("Error: --ignore-scans-in-progress only applies with --no-wait")
     if args.min_remaining < 0:
         sys.exit("Error: --min-remaining must be >= 0")
     if args.rl_check_every < 1:
@@ -3382,7 +3361,7 @@ def main() -> None:
         interval=args.create_interval,
         batch_size=args.batch_size,
         batch_pause=args.batch_pause,
-        org_turn=args.org_turn,
+        org_turn=DEFAULT_ORG_TURN,
     )
     inflight = InflightTracker(
         cap=args.max_inflight, ctx=ctx, central_repo=args.central_repo, max_queued=args.max_queued,
@@ -3437,7 +3416,7 @@ def main() -> None:
     veracode_profiles: set[str] | None = None
     scanning: ScanGuard | None = None
     use_veracode = args.veracode_skip_existing
-    check_scanning = args.no_wait and not args.ignore_scans_in_progress and not args.delete
+    check_scanning = args.no_wait and not args.delete
     if use_veracode or check_scanning:
         region, region_warning = resolve_veracode_region(
             args.veracode_region, os.environ.get("VERACODE_API_KEY_ID"),
@@ -3449,8 +3428,7 @@ def main() -> None:
             client = _veracode_client(region)
             inventory = fetch_veracode_inventory(region, require_profiles=use_veracode, client=client)
         except VeracodeError as exc:
-            hint = " (or pass --ignore-scans-in-progress)" if check_scanning and not use_veracode else ""
-            sys.exit(f"Error: Veracode profile fetch failed: {exc}{hint}")
+            sys.exit(f"Error: Veracode profile fetch failed: {exc}")
         if use_veracode:
             veracode_profiles = inventory.profiles
         if check_scanning:
@@ -3480,7 +3458,7 @@ def main() -> None:
     parallel_orgs = args.parallel_orgs or total_orgs
     print(f"Using {args.workers} parallel worker(s) per org, {min(parallel_orgs, total_orgs)} org(s) at a time.")
     if total_orgs > 1 and not args.delete:
-        print(f"Issue creation rotates between orgs, up to {args.org_turn} in a row per org.")
+        print(f"Issue creation rotates between orgs, up to {DEFAULT_ORG_TURN} in a row per org.")
     print(
         f"Rate-limit throttle: <= {GH_POINTS_PER_MIN} points/min, "
         f"<= {GH_CONTENT_PER_MIN} content writes/min, "
@@ -3506,11 +3484,7 @@ def main() -> None:
         if args.no_wait:
             print(
                 "No-wait mode: policy scans finish on the Veracode platform after the job ends. "
-                + (
-                    "Repos with a static scan still running are skipped."
-                    if scanning is not None else
-                    "Repos with a static scan still running are NOT checked (--ignore-scans-in-progress)."
-                )
+                "Repos with a static scan still running are skipped."
             )
 
     if args.delete:

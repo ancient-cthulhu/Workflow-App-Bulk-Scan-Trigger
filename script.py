@@ -3430,6 +3430,15 @@ def main() -> None:
         if not validate_org_name(args.org):
             sys.exit(f"Error: Invalid org name: {args.org!r}")
         orgs = [args.org]
+    elif app is not None:
+        print("No org given: finding every org the GitHub App is installed on...")
+        try:
+            orgs = app.installed_orgs()
+        except AppAuthError as exc:
+            sys.exit(f"Error: could not list the App's installations: {exc}. Pass an org or --org-file.")
+        if not orgs:
+            sys.exit("Error: the GitHub App is not installed on any org. Pass an org or --org-file.")
+        print(f"Found {len(orgs)} org(s): {', '.join(orgs)}")
     else:
         print("No org given: finding every org this token can reach...")
         found = discover_orgs(ctx)

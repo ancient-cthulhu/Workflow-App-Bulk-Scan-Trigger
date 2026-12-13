@@ -1283,6 +1283,23 @@ def check_org_access(org: str, ctx: GhContext) -> bool:
     return success
 
 
+def discover_orgs(ctx: GhContext) -> list[str] | None:
+    """Every org the token's user belongs to, or None if the list call failed."""
+    ok, out, _ = gh_call(
+        ["gh", "api", "user/orgs", "--paginate", "--jq", ".[].login"], ctx, cost=COST_READ,
+    )
+    if not ok:
+        return None
+    seen: set[str] = set()
+    orgs = []
+    for line in out.splitlines():
+        org = line.strip()
+        if org and validate_org_name(org) and org.lower() not in seen:
+            seen.add(org.lower())
+            orgs.append(org)
+    return orgs
+
+
 def _check_and_report(org: str, ctx: GhContext) -> bool:
     print(f"  Checking {org}...", end=" ", flush=True)
     ok = check_org_access(org, ctx)
@@ -2674,8 +2691,11 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
 
-    org_group = parser.add_mutually_exclusive_group(required=True)
-    org_group.add_argument("org", nargs="?", help="Single GitHub organization name")
+    org_group = parser.add_mutually_exclusive_group()
+    org_group.add_argument(
+        "org", nargs="?",
+        help="Single GitHub organization name. Omit (with no --org-file / --org-repo-file) to run on every org the token can reach.",
+    )
     org_group.add_argument(
         "--org-file",
         metavar="FILE",
@@ -3101,10 +3121,19 @@ def main() -> None:
         except OrgFileError as exc:
             sys.exit(f"Error: {exc}")
         print(f"Loaded {len(orgs)} org(s) from '{args.org_file}'.")
-    else:
+    elif args.org:
         if not validate_org_name(args.org):
             sys.exit(f"Error: Invalid org name: {args.org!r}")
         orgs = [args.org]
+    else:
+        print("No org given: finding every org this token can reach...")
+        found = discover_orgs(ctx)
+        if found is None:
+            sys.exit("Error: could not list your orgs (gh api user/orgs). Pass an org or --org-file.")
+        if not found:
+            sys.exit("Error: this token's user is not a member of any org. Pass an org or --org-file.")
+        orgs = found
+        print(f"Found {len(orgs)} org(s): {', '.join(orgs)}")
 
     total_orgs = len(orgs)
 

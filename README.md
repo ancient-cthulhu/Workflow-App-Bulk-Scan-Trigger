@@ -54,6 +54,9 @@ python script.py --org-file orgs.txt --veracode-skip-existing --no-wait
 # Single org
 python script.py my-github-org
 
+# Every org the token can reach (no org argument)
+python script.py --veracode-skip-existing
+
 # Multiple orgs
 python script.py --org-file orgs.txt
 
@@ -172,7 +175,7 @@ The command value must exactly match the Workflow App command name. This mismatc
 
 | Flag | Description |
 |------|-------------|
-| `org` | Single org name (positional argument) |
+| `org` | Single org name (positional argument). Omit it, and `--org-file` / `--org-repo-file`, to run on every org the token's user is a member of (`gh api user/orgs`). Orgs that restrict PAT access are left out of that list. |
 | `--org-file FILE` | Text file with one org per line. `#` and blank lines ignored. Duplicate orgs (case-insensitive) are processed once. Mutually exclusive with the positional org and `--org-repo-file`. |
 | `--org-repo-file FILE` | CSV file with 2 columns: `org` and `repo`. Supports quoted values. Targets only the listed org/repo combinations. `#` and blank lines ignored. Mutually exclusive with the positional org, `--org-file`, `--repo-file` and `--repo-wildcard`. See [Org-Repo Filtering](#org-repo-filtering). |
 | `--repo-file FILE` | Text file with one repo name per line (no org prefix). Entries may be glob patterns (`api-*`, `svc-v[12]`). Exact names are looked up directly (not limited by `--repo-limit`); a name that does not exist gets a `not_found` row. Mutually exclusive with `--repo-wildcard` and `--org-repo-file`. |

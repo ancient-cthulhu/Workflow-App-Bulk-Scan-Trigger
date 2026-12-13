@@ -498,6 +498,7 @@ class InflightTracker:
         self._wait_locks: dict[str, threading.Lock] = {}
         self._gave_up: dict[str, str] = {}
         self._sleepers = 0
+        self._uncapped: set[str] = set()
         self._lock = threading.Lock()  # guards _reserved
         # repo -> (org, confirmed_at); confirmed_at None while the write is pending
         self._reserved: dict[str, tuple[str, float | None]] = {}
@@ -567,6 +568,8 @@ class InflightTracker:
             return True
         where = f"{org}/{self.central_repo}"
         with self._wait_lock(org):
+            if org.lower() in self._uncapped:
+                return True
             reason = self._gave_up.get(org.lower())
             if reason:
                 log.warn(f"{reason} Not waiting again for this org.")
@@ -578,11 +581,12 @@ class InflightTracker:
                 runs = self._active_runs(org)
                 now = time.monotonic()
                 if isinstance(runs, str):
-                    return self._give_up(
-                        org, log,
-                        f"Cannot read Actions runs in {where} ({runs}). Check --central-repo "
-                        "and the token's Actions read access, or pass --max-inflight 0 --max-queued 0.",
+                    self._uncapped.add(org.lower())
+                    log.warn(
+                        f"Cannot read Actions runs in {where} ({runs}). Runner pacing is off for "
+                        "this org; check --central-repo and the token's Actions read access."
                     )
+                    return True
                 if runs is None:
                     first_error = now if first_error is None else first_error
                     if now - first_error >= self.error_timeout:

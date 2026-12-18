@@ -54,6 +54,7 @@ CLOSE_ATTEMPTS = 2
 DEFAULT_MAX_INFLIGHT = 0
 DEFAULT_MAX_QUEUED = 5
 DEFAULT_PARALLEL_ORGS = 0
+AUTO_PARALLEL_ORGS = 50
 DEFAULT_ORG_TURN = 3
 INFLIGHT_POLL_SECONDS = 60
 INFLIGHT_POLLS_PER_MIN = 20
@@ -197,7 +198,8 @@ def _env_int(key: str, default: int) -> int:
 
 CORE_MIN_REMAINING = _env_int("GH_RL_MIN_REMAINING", 100)
 CORE_CHECK_EVERY = _env_int("GH_RL_CHECK_EVERY", 50)
-DEFAULT_REPO_LIST_LIMIT = _env_int("REPO_LIST_LIMIT", 1000)
+DEFAULT_REPO_LIST_LIMIT = _env_int("REPO_LIST_LIMIT", 100000)
+LOOKUPS_BEFORE_LISTING = 50
 
 GH_POINTS_PER_MIN = _env_int("GH_POINTS_PER_MIN", 700)
 GH_CONTENT_PER_MIN = _env_int("GH_CONTENT_PER_MIN", 20)
@@ -792,31 +794,69 @@ def load_org_repos_from_file(file_path: str) -> list[tuple[str, str]]:
     if not os.path.isfile(file_path):
         raise OrgRepoFileError(f"Org-repo file not found: {file_path}")
 
+    with open(file_path, encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh, quotechar='"', skipinitialspace=True))
+    first = next(
+        (r for r in rows if r and any(c.strip() for c in r) and not r[0].lstrip().startswith("#")), None,
+    )
+    if first and {"org", "repo", "action"} <= {c.strip().lower() for c in first}:
+        return _pairs_from_run_csv(rows, first, file_path)
+
     pairs: list[tuple[str, str]] = []
-    with open(file_path, encoding="utf-8") as fh:
-        reader = csv.reader(fh, quotechar='"', skipinitialspace=True)
-        line_num = 0
-        for row in reader:
-            line_num += 1
-            if not row or (len(row) == 1 and not row[0].strip()):
-                continue
-            if row[0].lstrip().startswith("#"):
-                continue
-            if len(row) != 2:
-                raise OrgRepoFileError(
-                    f"Line {line_num}: Expected 2 columns (org, repo), got {len(row)}"
-                )
-            org, repo = row[0].strip(), row[1].strip()
-            if not org or not repo:
-                raise OrgRepoFileError(f"Line {line_num}: org and repo cannot be empty")
-            if not validate_org_name(org):
-                raise OrgRepoFileError(f"Line {line_num}: Invalid org name: {org!r}")
-            if not validate_repo_name(repo):
-                raise OrgRepoFileError(f"Line {line_num}: Invalid repo name: {repo!r}")
-            pairs.append((org, repo))
+    line_num = 0
+    for row in rows:
+        line_num += 1
+        if not row or (len(row) == 1 and not row[0].strip()):
+            continue
+        if row[0].lstrip().startswith("#"):
+            continue
+        if len(row) != 2:
+            raise OrgRepoFileError(
+                f"Line {line_num}: Expected 2 columns (org, repo), got {len(row)}"
+            )
+        org, repo = row[0].strip(), row[1].strip()
+        if not org or not repo:
+            raise OrgRepoFileError(f"Line {line_num}: org and repo cannot be empty")
+        if not validate_org_name(org):
+            raise OrgRepoFileError(f"Line {line_num}: Invalid org name: {org!r}")
+        if not validate_repo_name(repo):
+            raise OrgRepoFileError(f"Line {line_num}: Invalid repo name: {repo!r}")
+        pairs.append((org, repo))
 
     if not pairs:
         raise OrgRepoFileError(f"No org-repo pairs found in '{file_path}'")
+    return pairs
+
+
+OPEN_ISSUE_ACTIONS = frozenset({
+    "created", "created_unverified", "commented_existing", "skipped_existing_issue",
+    "failed_create_unknown", "failed_silent_block", "partial_delete", "failed_close",
+})
+
+
+def _pairs_from_run_csv(rows: list[list[str]], header: list[str], file_path: str) -> list[tuple[str, str]]:
+    """A CSV written by this script: the repos whose rows say a trigger issue
+    is (or may be) open. Repeated header rows from concatenated CSVs are skipped."""
+    col = {c.strip().lower(): i for i, c in enumerate(header)}
+    need = max(col["org"], col["repo"], col["action"])
+    seen: set[str] = set()
+    pairs: list[tuple[str, str]] = []
+    for row in rows:
+        if len(row) <= need:
+            continue
+        action = row[col["action"]].strip().removesuffix("_restore_failed")
+        if action not in OPEN_ISSUE_ACTIONS:
+            continue
+        org = row[col["org"]].strip()
+        repo = row[col["repo"]].strip().split("/", 1)[-1]
+        if not validate_org_name(org) or not validate_repo_name(repo):
+            continue
+        key = f"{org}/{repo}".lower()
+        if key not in seen:
+            seen.add(key)
+            pairs.append((org, repo))
+    if not pairs:
+        raise OrgRepoFileError(f"No repos with a trigger issue found in run CSV '{file_path}'")
     return pairs
 
 
@@ -1283,6 +1323,23 @@ def check_org_access(org: str, ctx: GhContext) -> bool:
     return success
 
 
+def discover_orgs(ctx: GhContext) -> list[str] | None:
+    """Every org the token's user belongs to, or None if the list call failed."""
+    ok, out, _ = gh_call(
+        ["gh", "api", "user/orgs", "--paginate", "--jq", ".[].login"], ctx, cost=COST_READ,
+    )
+    if not ok:
+        return None
+    seen: set[str] = set()
+    orgs = []
+    for line in out.splitlines():
+        org = line.strip()
+        if org and validate_org_name(org) and org.lower() not in seen:
+            seen.add(org.lower())
+            orgs.append(org)
+    return orgs
+
+
 def _check_and_report(org: str, ctx: GhContext) -> bool:
     print(f"  Checking {org}...", end=" ", flush=True)
     ok = check_org_access(org, ctx)
@@ -1356,9 +1413,10 @@ def resolve_targets(
 ) -> tuple[list[dict] | None, list[tuple[str, str]]]:
     """Repos for an explicit target list (--repo-file / --org-repo-file).
 
-    Exact names are fetched directly; the org is only listed when the list has
-    glob entries (and exact names the listing missed are still fetched). skip
-    holds lower-cased org/repo names to leave out (--resume).
+    Exact names are fetched directly; the org is listed when the list has glob
+    entries or more than LOOKUPS_BEFORE_LISTING names (one page per 100 repos
+    beats one call per name), and names the listing missed are still fetched.
+    skip holds lower-cased org/repo names to leave out (--resume).
 
     Returns (repos, missing) where missing is [(org/repo, action)] with action
     'not_found' or 'failed_repo_lookup'. repos is None if a needed org listing
@@ -1373,11 +1431,11 @@ def resolve_targets(
             exact.append(n)
 
     repos: list[dict] = []
-    if globs:
+    if globs or len(exact) > LOOKUPS_BEFORE_LISTING:
         listing = fetch_repos(org, limit, ctx)
-        if listing is None:
+        if listing is None and globs:
             return None, []
-        repos = filter_repos_by_names(listing, names)
+        repos = filter_repos_by_names(listing or [], names)
     have = {r["nameWithOwner"].split("/", 1)[-1].lower() for r in repos}
 
     missing: list[tuple[str, str]] = []
@@ -2674,8 +2732,11 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
 
-    org_group = parser.add_mutually_exclusive_group(required=True)
-    org_group.add_argument("org", nargs="?", help="Single GitHub organization name")
+    org_group = parser.add_mutually_exclusive_group()
+    org_group.add_argument(
+        "org", nargs="?",
+        help="Single GitHub organization name. Omit (with no --org-file / --org-repo-file) to run on every org the token can reach.",
+    )
     org_group.add_argument(
         "--org-file",
         metavar="FILE",
@@ -2811,9 +2872,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PARALLEL_ORGS,
         metavar="N",
         help=(
-            "Orgs processed at the same time (default: 0 = all). Issue creation "
-            "rotates between them, so while one org waits for its runners the "
-            "others keep triggering. --workers applies per org."
+            f"Orgs processed at the same time (default: 0 = all, up to {AUTO_PARALLEL_ORGS} "
+            "at once). Issue creation rotates between them, so while one org waits for "
+            "its runners the others keep triggering. --workers applies per org."
         ),
     )
     parser.add_argument(
@@ -2976,6 +3037,12 @@ def main() -> None:
         sys.exit("Error: --max-queued must be >= 0")
     if args.parallel_orgs < 0:
         sys.exit("Error: --parallel-orgs must be 0 (all) or more")
+    if args.delete and args.veracode_skip_existing:
+        sys.exit(
+            "Error: --veracode-skip-existing can't be used with --delete. A repo this tool "
+            "triggered gets a Veracode profile from that scan, so its trigger issue would "
+            "never be closed."
+        )
     if args.min_remaining < 0:
         sys.exit("Error: --min-remaining must be >= 0")
     if args.rl_check_every < 1:
@@ -3101,10 +3168,19 @@ def main() -> None:
         except OrgFileError as exc:
             sys.exit(f"Error: {exc}")
         print(f"Loaded {len(orgs)} org(s) from '{args.org_file}'.")
-    else:
+    elif args.org:
         if not validate_org_name(args.org):
             sys.exit(f"Error: Invalid org name: {args.org!r}")
         orgs = [args.org]
+    else:
+        print("No org given: finding every org this token can reach...")
+        found = discover_orgs(ctx)
+        if found is None:
+            sys.exit("Error: could not list your orgs (gh api user/orgs). Pass an org or --org-file.")
+        if not found:
+            sys.exit("Error: this token's user is not a member of any org. Pass an org or --org-file.")
+        orgs = found
+        print(f"Found {len(orgs)} org(s): {', '.join(orgs)}")
 
     total_orgs = len(orgs)
 
@@ -3150,7 +3226,7 @@ def main() -> None:
         print("DRY RUN: no issues will be created, closed, or enabled")
         print("================================================================\n")
 
-    parallel_orgs = args.parallel_orgs or total_orgs
+    parallel_orgs = args.parallel_orgs or min(total_orgs, AUTO_PARALLEL_ORGS)
     print(f"Using {args.workers} parallel worker(s) per org, {min(parallel_orgs, total_orgs)} org(s) at a time.")
     if total_orgs > 1 and not args.delete:
         print(f"Issue creation rotates between orgs, up to {DEFAULT_ORG_TURN} in a row per org.")

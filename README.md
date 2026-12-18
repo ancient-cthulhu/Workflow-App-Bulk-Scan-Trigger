@@ -21,7 +21,7 @@ For each repository in the target organization, the script:
 11. Writes a per-repo result row to the CSV audit trail
 12. Proactively checks GitHub Core **and GraphQL** rate limits and sleeps until reset if either is low
 
-Repos within an org are processed in parallel by a configurable thread pool (`--workers`), and every org runs at the same time by default (`--parallel-orgs`). Issue creation rotates between orgs: each org with a repo ready gets up to 3 creates, then the next org goes. An org whose runners are full has nothing ready, so it is passed over and picked up again once its runs finish. Each repo is one atomic work unit so the enable-issues / create-issue / restore-issues sequence stays consistent per repo while different repos run concurrently. Issue creation itself is serialized globally regardless of worker count.
+Repos within an org are processed in parallel by a configurable thread pool (`--workers`), and every org runs at the same time by default, up to 50 at once (`--parallel-orgs`). Issue creation rotates between orgs: each org with a repo ready gets up to 3 creates, then the next org goes. An org whose runners are full has nothing ready, so it is passed over and picked up again once its runs finish. Each repo is one atomic work unit so the enable-issues / create-issue / restore-issues sequence stays consistent per repo while different repos run concurrently. Issue creation itself is serialized globally regardless of worker count.
 
 > **Scans are not triggered directly.** The issue acts as a signal to the Veracode Workflow App, which initiates scans based on the `veracode.yml` configuration in each repository. If `issues.trigger` is not set to `true` in `veracode.yml`, no scan will start.
 
@@ -53,6 +53,9 @@ python script.py --org-file orgs.txt --veracode-skip-existing --no-wait
 ```bash
 # Single org
 python script.py my-github-org
+
+# Every org the token can reach (no org argument)
+python script.py --veracode-skip-existing
 
 # Multiple orgs
 python script.py --org-file orgs.txt
@@ -172,9 +175,9 @@ The command value must exactly match the Workflow App command name. This mismatc
 
 | Flag | Description |
 |------|-------------|
-| `org` | Single org name (positional argument) |
+| `org` | Single org name (positional argument). Omit it, and `--org-file` / `--org-repo-file`, to run on every org the token's user is a member of (`gh api user/orgs`). Orgs that restrict PAT access are left out of that list. |
 | `--org-file FILE` | Text file with one org per line. `#` and blank lines ignored. Duplicate orgs (case-insensitive) are processed once. Mutually exclusive with the positional org and `--org-repo-file`. |
-| `--org-repo-file FILE` | CSV file with 2 columns: `org` and `repo`. Supports quoted values. Targets only the listed org/repo combinations. `#` and blank lines ignored. Mutually exclusive with the positional org, `--org-file`, `--repo-file` and `--repo-wildcard`. See [Org-Repo Filtering](#org-repo-filtering). |
+| `--org-repo-file FILE` | CSV file with 2 columns: `org` and `repo`, or a CSV written by an earlier run of this script (targets the repos whose trigger issue is or may be open). Supports quoted values. Targets only the listed org/repo combinations. `#` and blank lines ignored. Mutually exclusive with the positional org, `--org-file`, `--repo-file` and `--repo-wildcard`. See [Org-Repo Filtering](#org-repo-filtering). |
 | `--repo-file FILE` | Text file with one repo name per line (no org prefix). Entries may be glob patterns (`api-*`, `svc-v[12]`). Exact names are looked up directly (not limited by `--repo-limit`); a name that does not exist gets a `not_found` row. Mutually exclusive with `--repo-wildcard` and `--org-repo-file`. |
 | `--repo-wildcard PATTERN` | Wildcard filter, case-insensitive. Mutually exclusive with `--repo-file` and `--org-repo-file`. |
 | `--delete` | Close previously created trigger issues instead of creating new ones. See [Delete Mode](#delete-mode). |
@@ -185,10 +188,10 @@ The command value must exactly match the Workflow App command name. This mismatc
 | `--rescan-existing` | If an open trigger issue already exists, comment `Veracode All Scans` on it to re-trigger the scan instead of skipping the repo. A new issue is only created when none is open. Off by default. See [Duplicate Protection and Rescans](#duplicate-protection-and-rescans). |
 | `--dry-run` | Report what would happen. Makes no writes of any kind. Works in create and delete mode. |
 | `--stale-days N` | Only create issues for repos not scanned in the last N days. Disabled by default. `0` disables. Ignored in delete mode. |
-| `--veracode-skip-existing` | Query the Veracode platform once at startup and skip repos that already have a profile named `<org>/<repo>` (case-insensitive). |
+| `--veracode-skip-existing` | Query the Veracode platform once at startup and skip repos that already have a profile named `<org>/<repo>` (case-insensitive). Create mode only. |
 | `--veracode-region {commercial,eu,federal}` | Veracode region. Default: from the `VERACODE_API_KEY_ID` prefix, else `commercial` (see [Credentials](#veracode-only-required-with---veracode-skip-existing-or---no-wait)) |
 | `--workers N` | Parallel worker threads per org (default: `5`, max: `50`). Affects reads and skip paths only. Issue creation is always serial. |
-| `--parallel-orgs N` | Orgs processed at the same time (default: `0` = all). `1` = one org after another. |
+| `--parallel-orgs N` | Orgs processed at the same time (default: `0` = all, up to 50 at once; pass a number to go higher). `1` = one org after another. |
 | `--create-interval SECONDS` | **Minimum seconds between issue creations, global across all workers and orgs (default: `25`).** |
 | `--batch-size N` | Pause after every N issues successfully created or commented (`0` = off) |
 | `--batch-pause SECONDS` | Seconds to pause between batches so the Veracode queue drains (default: `900`) |
@@ -200,7 +203,7 @@ The command value must exactly match the Workflow App command name. This mismatc
 | `--output FILE` | CSV output path (default: `vcbaseline-<create\|delete>[-dryrun]-<YYYYmmdd-HHMMSS>.csv`). Refuses to replace an existing file. |
 | `--overwrite` | Allow `--output` to replace an existing file |
 | `--resume CSV` | Continue a previous run: skip repos already done in CSV and append to it. See [Resuming](#resuming-after-a-failure). |
-| `--repo-limit N` | Max repos to fetch per org (default: `1000`). The script warns if a result hits this number, as the list may be truncated. |
+| `--repo-limit N` | Max repos to fetch per org (default: `100000`). The script warns if a result hits this number, as the list may be truncated. |
 | `--min-remaining N` | Pause when Core or GraphQL remaining <= N (default: `100`) |
 | `--rl-check-every N` | Query the rate limit every N gh calls (default: `50`) |
 | `--strict-orgs` | Check access to every org before any work and abort if one is inaccessible. Default: record and skip it. |
@@ -211,7 +214,7 @@ The command value must exactly match the Workflow App command name. This mismatc
 |----------|---------|---------|
 | `GH_RL_MIN_REMAINING` | `100` | Same as `--min-remaining` |
 | `GH_RL_CHECK_EVERY` | `50` | Same as `--rl-check-every` |
-| `REPO_LIST_LIMIT` | `1000` | Same as `--repo-limit` |
+| `REPO_LIST_LIMIT` | `100000` | Same as `--repo-limit` |
 | `GH_POINTS_PER_MIN` | `700` | Secondary-limit point budget (GitHub allows 900 REST / 2000 GraphQL) |
 | `GH_CONTENT_PER_MIN` | `20` | Content writes per minute (GitHub allows 80) |
 | `GH_CONTENT_PER_HOUR` | `140` | Content writes per hour (GitHub allows 500) |
@@ -275,7 +278,16 @@ Rate limit pauses are logged to stderr so the CSV output stays clean.
 
 ## Delete Mode
 
-`--delete` closes open issues titled exactly `Veracode Baseline Scans` (pull requests excluded) with a REST `PATCH state=closed, state_reason=not_planned`.
+`--delete` closes open issues titled exactly `Veracode Baseline Scans` (pull requests excluded) with a REST `PATCH state=closed, state_reason=not_planned`. GitHub's REST API cannot delete issues, so they are closed as not planned.
+
+**Cleaning up after a create run: pass its CSV.**
+
+```bash
+python script.py --delete --org-repo-file vcbaseline-create-20261212-101500.csv --dry-run
+python script.py --delete --org-repo-file vcbaseline-create-20261212-101500.csv
+```
+
+Only repos the create run gave a trigger issue are visited, so repos that never got one (and above all their Issues settings) are left alone. Without the CSV, `--delete` with an org, `--org-file` or no org at all checks every repo, as before. `--veracode-skip-existing` is refused in delete mode: the scans this tool triggered created those profiles, so it would skip exactly the issues you want closed.
 
 - **Throughput.** A close is a mutation but not a content write, so it is not held to the 140/hour content budget. Closes are paced by `--close-per-minute` (default 40, about 2,400/hour) and the global 1 second gap between all mutations (Issues toggles included), so the hard ceiling is 60 mutations/minute.
 - **Retries.** The PATCH is idempotent and is retried on rate limits. On a timeout the issue state is read back: closed counts as closed, still open is retried once, unknown is `failed_close`.
@@ -283,7 +295,7 @@ Rate limit pauses are logged to stderr so the CSV output stays clean.
 - **Filters.** `--issue-author LOGIN` and `--match-body` narrow what gets closed.
 - **Issues disabled.** On a repo with Issues disabled GitHub's issue *list* answers HTTP 200 with `[]` even when issues exist (only single-issue reads return 410), so an empty list proves nothing. Repos the org listing reports as Issues-disabled are therefore always enabled, listed, closed and restored, even when nothing turns out to match. Repos reported as enabled are listed first and only toggled if the list answers 410 (Issues switched off since the listing).
 
-Sizing example, 2,000 orgs x 50 repos, one trigger issue each, 30% with Issues disabled: about 100k reads and 160k mutations (100k closes, 30k enables, 30k restores), no content writes. Every disabled repo costs an enable and a restore whether or not it has an issue to close. The 1 second mutation gap makes that roughly 45 hours; a token limited to 5,000 requests/hour is the tighter bound at about 52 hours (15,000/hour tokens stay at ~45). Charging closes as content writes (140/hour, as earlier versions did) would take about 30 days for the same run. `--close-comment` puts every close back on the content budget.
+Sizing example, 2,000 orgs x 50 repos, one trigger issue each, 30% with Issues disabled: about 100k reads and 160k mutations (100k closes, 30k enables, 30k restores), no content writes. The 1 second mutation gap makes that roughly 45 hours; a token limited to 5,000 requests/hour is the tighter bound at about 52 hours (15,000/hour tokens stay at ~45). With a create-run CSV only repos that got an issue are visited: if 40% of repos got one, that is about 40k reads and 64k mutations, roughly 18 hours. `--close-comment` puts every close back on the 140/hour content budget.
 
 ---
 
@@ -334,7 +346,7 @@ Case-insensitive. `#` and blank lines ignored. Lines containing `*`, `?` or `[` 
 
 Case-insensitive, applied to the repo name only, not the org prefix.
 
-Both filters combine with `--stale-days`, `--veracode-skip-existing`, `--workers` and `--delete`.
+Both filters combine with `--stale-days`, `--veracode-skip-existing` (create mode only), `--workers` and `--delete`.
 
 ---
 
@@ -370,9 +382,11 @@ python script.py --org-repo-file org_repos.csv
 
 The org list is derived from the file, so no positional org or `--org-file` is needed (and neither is allowed alongside it). Matching is case-insensitive. Lines starting with `#` and blank lines are ignored. The file is read with Python's CSV reader with quote support, so values containing special characters can be quoted safely.
 
-Exact repo names (here and in `--repo-file`) are fetched one by one (`GET /repos/{org}/{repo}`), so they are found however large the org is, and a name that does not exist is recorded as `not_found` (lookup errors as `failed_repo_lookup`); both count as failures. The org is only listed in full when the list contains glob entries. If every target in an org is missing and the org itself is unreachable, one `org_inaccessible` row is written instead.
+Exact repo names (here and in `--repo-file`) are fetched one by one (`GET /repos/{org}/{repo}`) when an org has up to 50 of them, so they are found however large the org is. With more than 50, or any glob entry, the org is listed once instead (one call per 100 repos) and only names the listing missed are fetched. A name that does not exist is recorded as `not_found` (lookup errors as `failed_repo_lookup`); both count as failures. If every target in an org is missing and the org itself is unreachable, one `org_inaccessible` row is written instead.
 
-Combines with `--stale-days`, `--veracode-skip-existing`, `--workers` and `--delete`:
+**A CSV from an earlier run works too.** Pass the CSV this script wrote (create or delete mode) and it targets the repos whose row says a trigger issue is or may be open: `created`, `created_unverified`, `commented_existing`, `skipped_existing_issue`, `failed_create_unknown`, `failed_silent_block`, `partial_delete`, `failed_close`. Several CSVs concatenated into one file are fine. This is the cheapest way to clean up after a create run (see [Delete Mode](#delete-mode)).
+
+Combines with `--stale-days`, `--veracode-skip-existing`, `--workers` and `--delete` (`--veracode-skip-existing` is create mode only):
 
 ```bash
 # Only listed org/repo combinations not scanned in 30 days, 10 workers
@@ -434,13 +448,10 @@ The first Ctrl-C stops the run safely: repos not yet started are cancelled, runn
 ### Large-run example
 
 ```bash
-# Orgs over 1,000 repos
-python script.py --repo-limit 5000 my-github-org
-
 # Very large, paced bulk run
 GH_POINTS_PER_MIN=500 GH_CONTENT_PER_MIN=15 GH_CONTENT_PER_HOUR=140 \
 python script.py --org-file orgs.txt \
-  --repo-limit 10000 --stale-days 30 --veracode-skip-existing \
+  --stale-days 30 --veracode-skip-existing \
   --workers 15 --min-remaining 500 --rl-check-every 25 \
   2>&1 | tee vcbaseline.log
 ```

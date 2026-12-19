@@ -85,7 +85,7 @@ gh --version      # GitHub CLI v2+
 python --version  # Python 3.9+
 ```
 
-Stdlib only by default. `--veracode-skip-existing` additionally requires:
+Stdlib only by default. GitHub App auth needs `pip install "PyJWT[crypto]>=2.15.1"`. `--veracode-skip-existing` additionally requires:
 
 ```bash
 pip install veracode-api-signing requests
@@ -95,7 +95,25 @@ pip install veracode-api-signing requests
 
 ## Credentials
 
-### GitHub.com and GHEC
+The script signs in with a GitHub App when `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are both set, otherwise with your `gh` login or `GH_TOKEN` (personal access token). Setting only one of the two App variables is an error. Every flag works the same with either; with no org given, an App runs on every org it is installed on and a PAT on every org its user belongs to.
+
+### GitHub App (multi-org)
+
+```bash
+export GITHUB_APP_ID=123456
+export GITHUB_APP_PRIVATE_KEY="$(cat app.private-key.pem)"
+```
+
+`GITHUB_APP_PRIVATE_KEY` takes the PEM text, the PEM on one line with `\n`, or a path to the `.pem` file. The script signs a JWT, looks up each org's installation (`GET /orgs/{org}/installation`), mints a 1-hour installation token per org and caches it, renewing 10 minutes before expiry. Orgs where the App is not installed (or suspended) are reported and skipped; the run continues. Needs `pip install "PyJWT[crypto]>=2.15.1"`. Each `gh` call gets that org's token in `GH_TOKEN` / `GH_ENTERPRISE_TOKEN`, so no `gh auth login` is needed (GHES and GHE.com included, via `--hostname`). An org without the App gets an `app_not_installed` CSV row and counts as a failure. Issues are opened by `<app-slug>[bot]`.
+
+|Permission|Access|Why|
+|---|---|---|
+|Issues|Read and write|create, comment on and close trigger issues|
+|Administration|Read and write|enable Issues where disabled, then restore|
+|Checks|Read|`--stale-days`|
+|Actions|Read|runner pacing, `--max-queued` / `--max-inflight` (central `veracode` repo)|
+
+### Personal access token: GitHub.com and GHEC
 
 ```bash
 gh auth login
@@ -105,7 +123,7 @@ export GH_TOKEN=ghp_yourtoken
 
 Use a token dedicated to this script. Do not reuse the Workflow App's token, and never use a workflow's `GITHUB_TOKEN`.
 
-### GitHub Enterprise Server (GHES)
+### Personal access token: GitHub Enterprise Server (GHES)
 
 ```bash
 gh auth login --hostname github.mycompany.com
@@ -134,7 +152,7 @@ The API account needs read access to the Applications API (Security Lead, Review
 
 Without `--veracode-region`, the region is read from the `VERACODE_API_KEY_ID` prefix (`vera01ei-...` = eu, `vera01fi-...` = federal, `vera01gi-...` or no prefix = commercial). An explicit `--veracode-region` that contradicts the key prints a warning. Keys read only from `~/.veracode/credentials` are not inspected, so pass `--veracode-region` for non-commercial accounts in that case.
 
-### Required Permissions
+### Required Permissions (personal access token)
 
 Use a classic personal access token with these scopes:
 
@@ -175,7 +193,7 @@ The command value must exactly match the Workflow App command name. This mismatc
 
 | Flag | Description |
 |------|-------------|
-| `org` | Single org name (positional argument). Omit it, and `--org-file` / `--org-repo-file`, to run on every org the token's user is a member of (`gh api user/orgs`). Orgs that restrict PAT access are left out of that list. |
+| `org` | Single org name (positional argument). Omit it, and `--org-file` / `--org-repo-file`, to run on every org: with GitHub App auth, every org the App is installed on; with a PAT, every org the token's user is a member of (`gh api user/orgs`, which leaves out orgs that restrict PAT access). |
 | `--org-file FILE` | Text file with one org per line. `#` and blank lines ignored. Duplicate orgs (case-insensitive) are processed once. Mutually exclusive with the positional org and `--org-repo-file`. |
 | `--org-repo-file FILE` | CSV file with 2 columns: `org` and `repo`, or a CSV written by an earlier run of this script (targets the repos whose trigger issue is or may be open). Supports quoted values. Targets only the listed org/repo combinations. `#` and blank lines ignored. Mutually exclusive with the positional org, `--org-file`, `--repo-file` and `--repo-wildcard`. See [Org-Repo Filtering](#org-repo-filtering). |
 | `--repo-file FILE` | Text file with one repo name per line (no org prefix). Entries may be glob patterns (`api-*`, `svc-v[12]`). Exact names are looked up directly (not limited by `--repo-limit`); a name that does not exist gets a `not_found` row. Mutually exclusive with `--repo-wildcard` and `--org-repo-file`. |
@@ -188,7 +206,7 @@ The command value must exactly match the Workflow App command name. This mismatc
 | `--rescan-existing` | If an open trigger issue already exists, comment `Veracode All Scans` on it to re-trigger the scan instead of skipping the repo. A new issue is only created when none is open. Off by default. See [Duplicate Protection and Rescans](#duplicate-protection-and-rescans). |
 | `--dry-run` | Report what would happen. Makes no writes of any kind. Works in create and delete mode. |
 | `--stale-days N` | Only create issues for repos not scanned in the last N days. Disabled by default. `0` disables. Ignored in delete mode. |
-| `--veracode-skip-existing` | Query the Veracode platform once at startup and skip repos that already have a profile named `<org>/<repo>` (case-insensitive). Create mode only. |
+| `--veracode-skip-existing` | Query the Veracode platform once at startup and skip repos that already have a profile named `<org>/<repo>` (case-insensitive). In delete mode it leaves those repos' trigger issues open (with a warning); drop it to close everything. |
 | `--veracode-region {commercial,eu,federal}` | Veracode region. Default: from the `VERACODE_API_KEY_ID` prefix, else `commercial` (see [Credentials](#veracode-only-required-with---veracode-skip-existing-or---no-wait)) |
 | `--workers N` | Parallel worker threads per org (default: `5`, max: `50`). Affects reads and skip paths only. Issue creation is always serial. |
 | `--parallel-orgs N` | Orgs processed at the same time (default: `0` = all, up to 50 at once; pass a number to go higher). `1` = one org after another. |
@@ -287,7 +305,7 @@ python script.py --delete --org-repo-file vcbaseline-create-20261212-101500.csv 
 python script.py --delete --org-repo-file vcbaseline-create-20261212-101500.csv
 ```
 
-Only repos the create run gave a trigger issue are visited, so repos that never got one (and above all their Issues settings) are left alone. Without the CSV, `--delete` with an org, `--org-file` or no org at all checks every repo, as before. `--veracode-skip-existing` is refused in delete mode: the scans this tool triggered created those profiles, so it would skip exactly the issues you want closed.
+Only repos the create run gave a trigger issue are visited, so repos that never got one (and above all their Issues settings) are left alone. Without the CSV, `--delete` with an org, `--org-file` or no org at all checks every repo, as before. `--veracode-skip-existing` still works in delete mode but leaves every repo with a Veracode profile alone, and a warning says so: the scans this tool triggered created those profiles, so it skips exactly the issues you most likely want closed. Leave it off for a full cleanup.
 
 - **Throughput.** A close is a mutation but not a content write, so it is not held to the 140/hour content budget. Closes are paced by `--close-per-minute` (default 40, about 2,400/hour) and the global 1 second gap between all mutations (Issues toggles included), so the hard ceiling is 60 mutations/minute.
 - **Retries.** The PATCH is idempotent and is retried on rate limits. On a timeout the issue state is read back: closed counts as closed, still open is retried once, unknown is `failed_close`.
@@ -346,7 +364,7 @@ Case-insensitive. `#` and blank lines ignored. Lines containing `*`, `?` or `[` 
 
 Case-insensitive, applied to the repo name only, not the org prefix.
 
-Both filters combine with `--stale-days`, `--veracode-skip-existing` (create mode only), `--workers` and `--delete`.
+Both filters combine with `--stale-days`, `--veracode-skip-existing`, `--workers` and `--delete`.
 
 ---
 
@@ -386,7 +404,7 @@ Exact repo names (here and in `--repo-file`) are fetched one by one (`GET /repos
 
 **A CSV from an earlier run works too.** Pass the CSV this script wrote (create or delete mode) and it targets the repos whose row says a trigger issue is or may be open: `created`, `created_unverified`, `commented_existing`, `skipped_existing_issue`, `failed_create_unknown`, `failed_silent_block`, `partial_delete`, `failed_close`. Several CSVs concatenated into one file are fine. This is the cheapest way to clean up after a create run (see [Delete Mode](#delete-mode)).
 
-Combines with `--stale-days`, `--veracode-skip-existing`, `--workers` and `--delete` (`--veracode-skip-existing` is create mode only):
+Combines with `--stale-days`, `--veracode-skip-existing`, `--workers` and `--delete`:
 
 ```bash
 # Only listed org/repo combinations not scanned in 30 days, 10 workers

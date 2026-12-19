@@ -95,6 +95,8 @@ pip install veracode-api-signing requests
 
 ## Credentials
 
+The script signs in with a GitHub App when `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are both set, otherwise with your `gh` login or `GH_TOKEN` (personal access token). Setting only one of the two App variables is an error. Every flag works the same with either; with no org given, an App runs on every org it is installed on and a PAT on every org its user belongs to.
+
 ### GitHub App (multi-org)
 
 ```bash
@@ -109,7 +111,7 @@ export GITHUB_APP_PRIVATE_KEY="$(cat app.private-key.pem)"
 |Issues|Read and write|create, comment on and close trigger issues|
 |Administration|Read and write|enable Issues where disabled, then restore|
 |Checks|Read|`--stale-days`|
-|Actions|Read|`--max-inflight` (central `veracode` repo)|
+|Actions|Read|runner pacing, `--max-queued` / `--max-inflight` (central `veracode` repo)|
 
 ### Personal access token: GitHub.com and GHEC
 

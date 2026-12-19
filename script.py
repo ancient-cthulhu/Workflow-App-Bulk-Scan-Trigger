@@ -1037,12 +1037,6 @@ def _is_graphql_call(args: list[str]) -> bool:
     return args[1] == "api" and len(args) > 2 and args[2] == "graphql"
 
 
-def _looks_silently_rate_limited(stdout: str) -> bool:
-    """True if a successful GraphQL call's body is really a rate-limit error."""
-    text = _graphql_error_text(stdout)
-    return text is not None and _is_rate_limited(text)
-
-
 def _is_rate_limited(text: str) -> bool:
     lowered = text.lower()
     return any(pat in lowered for pat in _RATE_LIMIT_PATTERNS)

@@ -31,5 +31,8 @@ Result: identical in all 32 scenarios, in PAT mode and App mode. The only differ
 
 ## Future work
 
-- Merging the App branch into `main` would leave one file supporting both auth modes. PyJWT is imported only on the App path, and in PAT mode the App branch is identical to `main` in all 32 scenarios. This needs an owner decision because it changes what `main` ships.
 - Splitting `main()` only after there is a scenario for each validation error.
+
+## Auth merge
+
+The App branch is merged into `main`, giving one script for both auth modes, as in the bulk integrator. The App is used when `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are set; otherwise the PAT is. PyJWT is imported only on the App path. With PyJWT not installed, PAT mode is identical to the previous `main` in all 32 scenarios.

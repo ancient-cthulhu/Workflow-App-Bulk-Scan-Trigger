@@ -3038,10 +3038,11 @@ def main() -> None:
     if args.parallel_orgs < 0:
         sys.exit("Error: --parallel-orgs must be 0 (all) or more")
     if args.delete and args.veracode_skip_existing:
-        sys.exit(
-            "Error: --veracode-skip-existing can't be used with --delete. A repo this tool "
-            "triggered gets a Veracode profile from that scan, so its trigger issue would "
-            "never be closed."
+        print(
+            "Warning: --veracode-skip-existing with --delete leaves the trigger issue open on every "
+            "repo that has a Veracode profile, including repos whose profile came from a scan this "
+            "tool triggered. Drop the flag to close them all.",
+            file=sys.stderr,
         )
     if args.min_remaining < 0:
         sys.exit("Error: --min-remaining must be >= 0")

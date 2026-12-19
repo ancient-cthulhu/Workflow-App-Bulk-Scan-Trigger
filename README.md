@@ -204,7 +204,7 @@ The command value must exactly match the Workflow App command name. This mismatc
 | `--rescan-existing` | If an open trigger issue already exists, comment `Veracode All Scans` on it to re-trigger the scan instead of skipping the repo. A new issue is only created when none is open. Off by default. See [Duplicate Protection and Rescans](#duplicate-protection-and-rescans). |
 | `--dry-run` | Report what would happen. Makes no writes of any kind. Works in create and delete mode. |
 | `--stale-days N` | Only create issues for repos not scanned in the last N days. Disabled by default. `0` disables. Ignored in delete mode. |
-| `--veracode-skip-existing` | Query the Veracode platform once at startup and skip repos that already have a profile named `<org>/<repo>` (case-insensitive). Create mode only. |
+| `--veracode-skip-existing` | Query the Veracode platform once at startup and skip repos that already have a profile named `<org>/<repo>` (case-insensitive). In delete mode it leaves those repos' trigger issues open (with a warning); drop it to close everything. |
 | `--veracode-region {commercial,eu,federal}` | Veracode region. Default: from the `VERACODE_API_KEY_ID` prefix, else `commercial` (see [Credentials](#veracode-only-required-with---veracode-skip-existing-or---no-wait)) |
 | `--workers N` | Parallel worker threads per org (default: `5`, max: `50`). Affects reads and skip paths only. Issue creation is always serial. |
 | `--parallel-orgs N` | Orgs processed at the same time (default: `0` = all, up to 50 at once; pass a number to go higher). `1` = one org after another. |
@@ -303,7 +303,7 @@ python script.py --delete --org-repo-file vcbaseline-create-20261212-101500.csv 
 python script.py --delete --org-repo-file vcbaseline-create-20261212-101500.csv
 ```
 
-Only repos the create run gave a trigger issue are visited, so repos that never got one (and above all their Issues settings) are left alone. Without the CSV, `--delete` with an org, `--org-file` or no org at all checks every repo, as before. `--veracode-skip-existing` is refused in delete mode: the scans this tool triggered created those profiles, so it would skip exactly the issues you want closed.
+Only repos the create run gave a trigger issue are visited, so repos that never got one (and above all their Issues settings) are left alone. Without the CSV, `--delete` with an org, `--org-file` or no org at all checks every repo, as before. `--veracode-skip-existing` still works in delete mode but leaves every repo with a Veracode profile alone, and a warning says so: the scans this tool triggered created those profiles, so it skips exactly the issues you most likely want closed. Leave it off for a full cleanup.
 
 - **Throughput.** A close is a mutation but not a content write, so it is not held to the 140/hour content budget. Closes are paced by `--close-per-minute` (default 40, about 2,400/hour) and the global 1 second gap between all mutations (Issues toggles included), so the hard ceiling is 60 mutations/minute.
 - **Retries.** The PATCH is idempotent and is retried on rate limits. On a timeout the issue state is read back: closed counts as closed, still open is retried once, unknown is `failed_close`.
@@ -362,7 +362,7 @@ Case-insensitive. `#` and blank lines ignored. Lines containing `*`, `?` or `[` 
 
 Case-insensitive, applied to the repo name only, not the org prefix.
 
-Both filters combine with `--stale-days`, `--veracode-skip-existing` (create mode only), `--workers` and `--delete`.
+Both filters combine with `--stale-days`, `--veracode-skip-existing`, `--workers` and `--delete`.
 
 ---
 
@@ -402,7 +402,7 @@ Exact repo names (here and in `--repo-file`) are fetched one by one (`GET /repos
 
 **A CSV from an earlier run works too.** Pass the CSV this script wrote (create or delete mode) and it targets the repos whose row says a trigger issue is or may be open: `created`, `created_unverified`, `commented_existing`, `skipped_existing_issue`, `failed_create_unknown`, `failed_silent_block`, `partial_delete`, `failed_close`. Several CSVs concatenated into one file are fine. This is the cheapest way to clean up after a create run (see [Delete Mode](#delete-mode)).
 
-Combines with `--stale-days`, `--veracode-skip-existing`, `--workers` and `--delete` (`--veracode-skip-existing` is create mode only):
+Combines with `--stale-days`, `--veracode-skip-existing`, `--workers` and `--delete`:
 
 ```bash
 # Only listed org/repo combinations not scanned in 30 days, 10 workers

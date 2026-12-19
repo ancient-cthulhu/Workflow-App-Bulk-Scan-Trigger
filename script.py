@@ -1320,12 +1320,6 @@ def _is_graphql_call(args: list[str]) -> bool:
     return args[1] == "api" and len(args) > 2 and args[2] == "graphql"
 
 
-def _looks_silently_rate_limited(stdout: str) -> bool:
-    """True if a successful GraphQL call's body is really a rate-limit error."""
-    text = _graphql_error_text(stdout)
-    return text is not None and _is_rate_limited(text)
-
-
 def _is_rate_limited(text: str) -> bool:
     lowered = text.lower()
     return any(pat in lowered for pat in _RATE_LIMIT_PATTERNS)
@@ -3334,10 +3328,11 @@ def main() -> None:
     if args.parallel_orgs < 0:
         sys.exit("Error: --parallel-orgs must be 0 (all) or more")
     if args.delete and args.veracode_skip_existing:
-        sys.exit(
-            "Error: --veracode-skip-existing can't be used with --delete. A repo this tool "
-            "triggered gets a Veracode profile from that scan, so its trigger issue would "
-            "never be closed."
+        print(
+            "Warning: --veracode-skip-existing with --delete leaves the trigger issue open on every "
+            "repo that has a Veracode profile, including repos whose profile came from a scan this "
+            "tool triggered. Drop the flag to close them all.",
+            file=sys.stderr,
         )
     if args.min_remaining < 0:
         sys.exit("Error: --min-remaining must be >= 0")

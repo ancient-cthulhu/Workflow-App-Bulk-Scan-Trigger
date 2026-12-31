@@ -68,6 +68,8 @@ INFLIGHT_POLLS_PER_MIN = 20
 INFLIGHT_ERROR_TIMEOUT = 1800
 INFLIGHT_MAX_WAIT = 7 * 3600
 INFLIGHT_GRACE_SECONDS = 300
+RUN_SEARCH_LIMIT = 1000
+EARLY_CHECK_MIN_REPOS = 3
 VERIFY_DELAY_SECONDS = 3
 VERIFY_ATTEMPTS = 3
 COMMENT_SINCE_MARGIN_SECONDS = 120
@@ -157,8 +159,16 @@ _DEFAULT_CENTRAL_REPO = "veracode"
 _RUNS_JQ = '.total_count, (.workflow_runs[] | ((.display_title // "") + " " + (.name // "")) | @json)'
 
 
+_RUNS_SINCE_JQ = (
+    '.total_count, (.workflow_runs[] | '
+    '[.created_at, ((.display_title // "") + " " + (.name // ""))] | @json)'
+)
+
+
 def _names_repo(title: str, repo: str) -> bool:
-    pattern = r"(?<![\w.-])" + re.escape(repo.lower()) + r"(?![\w.-])"
+    full = re.escape(repo.lower())
+    short = re.escape(repo.lower().split("/", 1)[-1])
+    pattern = rf"(?:(?<![\w.-]){full}|(?<= - ){short})(?![\w.-])"
     return re.search(pattern, title.lower()) is not None
 
 
@@ -504,6 +514,8 @@ class InflightTracker:
         self._lock = threading.Lock()  # guards _reserved
         # repo -> (org, confirmed_at); confirmed_at None while the write is pending
         self._reserved: dict[str, tuple[str, float | None]] = {}
+        self._triggered: dict[str, float] = {}
+        self._early_checked: set[str] = set()
 
     @property
     def enabled(self) -> bool:
@@ -644,6 +656,142 @@ class InflightTracker:
         """Nothing was written: give the slot back."""
         with self._lock:
             self._reserved.pop(repo, None)
+
+    def _runs_between(self, org: str, start: float, end: float) -> list[tuple[float, str]] | None:
+        ok, out, _ = gh_call(
+            [
+                "gh", "api", f"repos/{org}/{self.central_repo}/actions/runs",
+                "-X", "GET",
+                "-f", f"created={_utc_iso(start)}..{_utc_iso(end)}",
+                "-f", "per_page=100",
+                "--paginate",
+                "--jq", _RUNS_SINCE_JQ,
+            ],
+            self.ctx.for_org(org),
+            cost=COST_READ,
+        )
+        if not ok:
+            return None
+        runs: list[tuple[float, str]] = []
+        total = 0
+        try:
+            for line in out.splitlines():
+                value = json.loads(line)
+                if isinstance(value, int):
+                    total = max(total, value)
+                else:
+                    created = datetime.fromisoformat(value[0].replace("Z", "+00:00"))
+                    runs.append((created.timestamp(), value[1]))
+        except (ValueError, TypeError, IndexError, AttributeError):
+            return None
+        if total <= RUN_SEARCH_LIMIT:
+            return runs
+        if end - start < 2:
+            return None
+        middle = (start + end) / 2
+        older = self._runs_between(org, start, middle)
+        newer = self._runs_between(org, middle, end)
+        return None if older is None or newer is None else older + newer
+
+    def _without_run(self, org: str, triggered: dict[str, float]) -> list[str] | None:
+        margin = COMMENT_SINCE_MARGIN_SECONDS
+        runs = self._runs_between(org, min(triggered.values()) - margin, time.time() + margin)
+        if runs is None:
+            return None
+        return [
+            repo for repo, at in triggered.items()
+            if not any(created >= at - margin and _names_repo(title, repo) for created, title in runs)
+        ]
+
+    def record_trigger(self, org: str, repo: str, log: "RepoLogger") -> None:
+        now = time.time()
+        with self._lock:
+            self._triggered[repo] = now
+            if org.lower() in self._early_checked:
+                return
+            due = {
+                r: at for r, at in self._triggered.items()
+                if r.split("/", 1)[0].lower() == org.lower() and now - at >= self.grace
+            }
+            if len(due) < EARLY_CHECK_MIN_REPOS:
+                return
+            self._early_checked.add(org.lower())
+        missing = self._without_run(org, due)
+        if missing is not None and len(missing) == len(due):
+            log.warn(
+                f"No scan has started in {org}/{self.central_repo} for any of the first {len(due)} "
+                f"triggered repos. {NO_SCAN_CAUSES}"
+            )
+
+    def find_missing_scans(self) -> tuple[list[str], list[str]]:
+        waiting: dict[str, dict[str, float]] = {}
+        for repo, at in self._triggered.items():
+            waiting.setdefault(repo.split("/", 1)[0], {})[repo] = at
+        missing: list[str] = []
+        unchecked: list[str] = []
+        announced = False
+        while waiting:
+            for org in list(waiting):
+                check_stop()
+                asked_at = time.time()
+                absent = self._without_run(org, waiting[org])
+                if absent is None:
+                    unchecked.append(org)
+                    del waiting[org]
+                    continue
+                missing += [r for r in absent if asked_at - waiting[org][r] >= self.grace]
+                waiting[org] = {r: waiting[org][r] for r in absent if asked_at - waiting[org][r] < self.grace}
+                if not waiting[org]:
+                    del waiting[org]
+            if waiting:
+                newest = max(at for repos in waiting.values() for at in repos.values())
+                left = max(1.0, newest + self.grace - time.time())
+                if not announced:
+                    announced = True
+                    count = sum(len(repos) for repos in waiting.values())
+                    print(f"\nWaiting up to {left / 60:.0f} min for {count} repo(s) to start scanning. Ctrl-C skips this.")
+                _sleep(min(self.poll_seconds, left))
+        return sorted(missing, key=str.lower), sorted(unchecked, key=str.lower)
+
+
+NO_SCAN_CAUSES = (
+    "Check that repo_list.yml does not exclude these repos, status.veracode.com, "
+    "that the Workflow App is installed on them, "
+    "and issues.trigger in veracode.yml."
+)
+
+
+def report_missing_scans(inflight: InflightTracker, output_file: str) -> None:
+    try:
+        missing, unchecked = inflight.find_missing_scans()
+    except (Aborted, KeyboardInterrupt):
+        print("\nSkipped the check that scans started.", file=sys.stderr)
+        return
+    if unchecked:
+        print(
+            f"\nWarning: could not check that scans started in {len(unchecked)} org(s): {', '.join(unchecked)}. "
+            f"The token needs Actions read access to {inflight.central_repo}.",
+            file=sys.stderr,
+        )
+    if not missing:
+        return
+    minutes = inflight.grace / 60
+    print(
+        f"\nWarning: {len(missing)} triggered repo(s) had no scan start within {minutes:.0f} min. {NO_SCAN_CAUSES}",
+        file=sys.stderr,
+    )
+    for repo in missing[:20]:
+        print(f"  {repo}", file=sys.stderr)
+    if len(missing) > 20:
+        print(f"  ... and {len(missing) - 20} more", file=sys.stderr)
+    path = f"{os.path.splitext(output_file)[0]}-no-scan.csv"
+    try:
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerows(repo.split("/", 1) for repo in missing)
+    except OSError as exc:
+        print(f"Could not write {path}: {exc}", file=sys.stderr)
+        return
+    print(f"Once fixed, trigger them again with: --org-repo-file {path} --rescan-existing", file=sys.stderr)
 
 
 @dataclass
@@ -2549,6 +2697,7 @@ def _process_create_repo(
             if action in ("created", "created_unverified", "commented_existing"):
                 inflight.confirm(name)
                 gate.record_success(log)
+                inflight.record_trigger(org, name, log)
             elif action.endswith("_unknown"):
                 inflight.confirm(name)  # may have landed: keep the slot counted
             else:
@@ -3698,6 +3847,9 @@ def main() -> None:
         )
     else:
         print(f"\nCSV Output: {output_file}")
+
+    if not interrupted:
+        report_missing_scans(inflight, output_file)
 
     code = exit_code(all_stats, interrupted)
     if code:

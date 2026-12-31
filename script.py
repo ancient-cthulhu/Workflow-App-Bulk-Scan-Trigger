@@ -755,7 +755,8 @@ class InflightTracker:
 
 
 NO_SCAN_CAUSES = (
-    "Check status.veracode.com, that the Workflow App is installed on these repos, "
+    "Check that repo_list.yml does not exclude these repos, status.veracode.com, "
+    "that the Workflow App is installed on them, "
     "and issues.trigger in veracode.yml."
 )
 

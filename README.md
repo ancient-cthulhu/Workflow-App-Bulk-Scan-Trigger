@@ -614,6 +614,7 @@ Other ways to re-trigger:
 
 - **Issues created but no scan ever starts**
   - The script warns about this at the end of a run and lists the repos in `<output>-no-scan.csv`.
+  - Check that `repo_list.yml` in the central repo does not exclude the repo (`exclude_repos`) or leave it out of `include_repos`.
   - Check status.veracode.com for an outage.
   - Check `issues.trigger: true` and the exact command string in `veracode.yml`. If the script ran inside Actions with `GITHUB_TOKEN`, the issue event never triggers a workflow. Use a PAT or App token.
 
